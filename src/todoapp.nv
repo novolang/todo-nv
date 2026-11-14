@@ -1,0 +1,389 @@
+// todoapp.nv — the program with no terminal: a file, a cursor and a key.
+//
+// `app_key` takes one key and changes the app.  It reads no terminal and
+// draws nothing, so a test can type keys and read back the lines, the
+// cursor, the mode and the file.  A key goes to vim-motions-nv unless it
+// is one of three the program keeps for itself.  Space in Normal mode
+// turns over the task under the cursor, or the tasks counted in front of
+// it.  Space in Visual mode turns over the tasks selected and leaves Visual
+// mode.  An Alt chord named in the configuration inserts its text in
+// Insert mode, Replace mode and the command line.
+//
+// The command line, entered with `:`, `/` and `?`, is read here, as the
+// model leaves it to the host.  A `/` or `?` line is a search for the text
+// as typed, not a pattern.
+
+use std.fs
+use std.list
+use std.str
+use keymodel
+use vimtext
+use vimmodal
+use vimkey
+use vimstep
+use todorow
+use todobuf
+use todoconf
+
+// TodoApp is the state of the program.  `cmd_kind` is -1 while no command
+// line is being typed, and otherwise one of the `CMDLINE_` numbers.  `rang`
+// is set when a key was refused, for the terminal to ring.
+pub struct TodoApp
+    var buf: TodoBuf
+    var modal: Modal
+    var path: Str
+    var conf: TodoConf
+    var msg: Str
+    var cmd: [Int]
+    var cmd_kind: Int
+    var quit: Bool
+    var help: Bool
+    var fresh: Bool
+    var rang: Bool
+    var why: Str
+
+// app_from_text is the app for the text of a file.  `exists` says whether
+// the file was there.  A `.txt` file with no task line is opened all the
+// same, and the status line says that `o` adds the first.
+pub fn app_from_text(path: Str, text: Str, exists: Bool, conf: TodoConf, high: Int) -> TodoApp
+    let buf = todobuf.buf_open(text, high)
+    var msg = "\"" + path + "\" [New]"
+    if exists
+        msg = "\"" + path + "\" " + describe(text, buf)
+    if exists and str.ends_with(str.lower(path), ".txt") and todobuf.buf_open_count(buf) + todobuf.buf_done_count(buf) == 0
+        msg = msg + "  No task line yet: o adds the first."
+    if not conf.valid
+        msg = msg + "  The configuration is not TOML."
+    TodoApp { buf: buf, modal: vimmodal.modal_new(), path: path, conf: conf, msg: msg,
+              cmd: [], cmd_kind: 0 - 1, quit: false, help: false, fresh: not exists,
+              rang: false, why: "" }
+
+// describe is how many lines and bytes a file has.
+fn describe(text: Str, b: TodoBuf) -> Str
+    str.from_int(list.len(b.rows)) + "L, " + str.from_int(str.len(text)) + "B"
+
+// app_open reads a file into an app.  A file that is not there is a new,
+// empty one, written by the first `:w`.
+pub fn app_open(path: Str, conf: TodoConf, high: Int) -> TodoApp [fs]
+    match fs.read(path)
+        Some(text) =>
+            app_from_text(path, text, true, conf, high)
+        None       =>
+            app_from_text(path, "", false, conf, high)
+
+// app_lines is the lines of the file as they would be written, without
+// their endings.
+pub fn app_lines(a: TodoApp) -> [Str]
+    var out: [Str] = []
+    for r in a.buf.rows
+        list.push(out, todorow.row_bytes(r))
+    out
+
+// ── The window ──────────────────────────────────────────────────────
+
+// app_resize tells the app how many lines of text the window holds.
+pub fn app_resize(var a: TodoApp, high: Int)
+    a.buf.high = high
+    follow(var a)
+
+// follow scrolls the window so that the cursor is in it.
+fn follow(var a: TodoApp)
+    let h = a.buf.high
+    var t = a.buf.top
+    if h > 0
+        if a.modal.line < t
+            t = a.modal.line
+        if a.modal.line >= t + h
+            t = a.modal.line - h + 1
+    a.buf.top = t
+
+// ── Keys ────────────────────────────────────────────────────────────
+
+// is_typing says whether the keys of a mode put text in.
+fn is_typing(mode: Int) -> Bool
+    mode == MODE_INSERT or mode == MODE_REPLACE
+
+// app_key takes one key.
+pub fn app_key(var a: TodoApp, k: KeyStroke) [fs]
+    if k.motion == keymodel.KEY_UP_EVENT
+        return
+    if a.help
+        a.help = false
+        return
+    a.msg = ""
+    let chord = chord_of(a, k)
+    if a.cmd_kind >= 0
+        cmdline_key(var a, k, chord)
+    else if chord != "" and is_typing(a.modal.mode)
+        for c in vimtext.decode_utf8(chord)
+            step_code(var a, c)
+    else if k.press.kind == keymodel.KEY_PRESS_CHAR and k.press.codepoint == ' ' and not keymodel.mods_any(k.mods) and plain_normal(a)
+        toggle_at_cursor(var a)
+    else if k.press.kind == keymodel.KEY_PRESS_CHAR and k.press.codepoint == ' ' and not keymodel.mods_any(k.mods) and is_visual(a.modal.mode)
+        toggle_selection(var a)
+    else
+        run_step(var a, vimstep.step(a.modal, a.buf, k))
+    follow(var a)
+
+// chord_of is the text of the Alt chord a key is, or the empty string.
+fn chord_of(a: TodoApp, k: KeyStroke) -> Str
+    if (k.mods.alt or k.mods.meta) and k.press.kind == keymodel.KEY_PRESS_CHAR
+        todoconf.conf_chord(a.conf, k.press.codepoint)
+    else
+        ""
+
+// is_visual says whether a mode is Visual mode over characters or lines.
+fn is_visual(mode: Int) -> Bool
+    mode == MODE_VISUAL or mode == MODE_VISUAL_LINE
+
+// plain_normal says whether the model waits for a new command: Normal mode
+// with no operator, prefix key or register chosen.  A count may be typed.
+fn plain_normal(a: TodoApp) -> Bool
+    a.modal.mode_of() == MODE_NORMAL and a.modal.reg == 0
+
+// step_code gives the model a key written as its number.
+fn step_code(var a: TodoApp, code: Int)
+    run_step(var a, vimstep.step_code(a.modal, a.buf, code))
+
+// run_step applies the answer of the model: the actions to the text, the
+// command line the model asks for, and the bell.
+fn run_step(var a: TodoApp, s: Step)
+    a.buf.hint_line = a.modal.line
+    a.buf.hint_col = a.modal.col
+    var m = todobuf.buf_apply_all(var a.buf, s.modal, s.actions)
+    for act in s.actions
+        match act
+            Bell                            =>
+                a.rang = true
+            EnterCommandLine(kind, initial) =>
+                a.cmd_kind = kind
+                a.cmd = []
+            _                               =>
+                continue
+    a.modal = vimstep.settle(m, a.buf)
+    if a.buf.missed
+        a.msg = "Pattern not found"
+
+// toggle_at_cursor is Space in Normal mode.  A count in front of it turns
+// over that many lines from the cursor.
+fn toggle_at_cursor(var a: TodoApp)
+    var n = a.modal.count
+    if n < 1
+        n = 1
+    var last = a.modal.line + n - 1
+    if last > a.buf.last_line()
+        last = a.buf.last_line()
+    let done = todobuf.buf_toggle(var a.buf, a.modal.line, last, a.modal.line, a.modal.col)
+    if done == 0
+        a.rang = true
+    a.modal = vimstep.settle(vimstep.step_code(a.modal, a.buf, K_ESC).modal, a.buf)
+
+// toggle_selection is Space in Visual mode.
+fn toggle_selection(var a: TodoApp)
+    var first = a.modal.anchor_line
+    var last = a.modal.line
+    if first > last
+        first = a.modal.line
+        last = a.modal.anchor_line
+    let done = todobuf.buf_toggle(var a.buf, first, last, first, 0)
+    if done == 0
+        a.rang = true
+    step_code(var a, K_ESC)
+
+// ── The command line ────────────────────────────────────────────────
+
+// word_start is the column where the word before the end of the line
+// begins.
+fn word_start(cmd: [Int]) -> Int
+    var i = list.len(cmd)
+    while i > 0 and vimtext.is_blank(cmd[i - 1])
+        i = i - 1
+    while i > 0 and not vimtext.is_blank(cmd[i - 1])
+        i = i - 1
+    i
+
+// cmdline_key takes a key while a command line is typed.
+fn cmdline_key(var a: TodoApp, k: KeyStroke, chord: Str)
+    let code = vimkey.key_code(k)
+    if chord != ""
+        a.cmd = [...a.cmd, ...vimtext.decode_utf8(chord)]
+    else if code == K_ESC or code == C_C
+        abort_cmdline(var a)
+    else if code == K_ENTER
+        submit_cmdline(var a)
+    else if code == K_BS
+        if list.len(a.cmd) == 0
+            abort_cmdline(var a)
+        else
+            a.cmd = a.cmd[0:list.len(a.cmd) - 1]
+    else if code == C_U
+        a.cmd = []
+    else if code == C_W
+        a.cmd = a.cmd[0:word_start(a.cmd)]
+    else if code >= 32 and code != 127 and code < KEY_NAMED
+        list.push(a.cmd, code)
+
+// abort_cmdline leaves the command line with nothing done.
+fn abort_cmdline(var a: TodoApp)
+    a.modal = vimstep.cmdline_abort(a.modal).modal
+    a.cmd_kind = 0 - 1
+    a.cmd = []
+
+// submit_cmdline ends the command line.  A search is asked of the text, and
+// a command is run.
+fn submit_cmdline(var a: TodoApp)
+    let kind = a.cmd_kind
+    let text = vimtext.encode_utf8(a.cmd)
+    a.cmd_kind = 0 - 1
+    a.cmd = []
+    run_step(var a, vimstep.cmdline_done(a.modal, a.buf, text))
+    if kind == CMDLINE_EX
+        run_ex(var a, text)
+
+// ── Commands ────────────────────────────────────────────────────────
+
+// Ex is a command line cut into its name, whether a `!` followed the
+// name, and its argument.
+struct Ex
+    name: Str
+    bang: Bool
+    arg: Str
+
+// ex_parse cuts a command line.  A leading range of the form `'<,'>`, which
+// Visual mode types, and the colons and blanks in front of the name are
+// dropped.
+fn ex_parse(text: Str) -> Ex
+    var s = str.trim(text)
+    if str.starts_with(s, "'<,'>")
+        s = str.trim(str.slice(s, 5, str.len(s)))
+    while str.starts_with(s, ":")
+        s = str.trim(str.slice(s, 1, str.len(s)))
+    var i = 0
+    let n = str.len(s)
+    while i < n and not is_name_end(str.byte_at_or(s, i, 0))
+        i = i + 1
+    var name = str.slice(s, 0, i)
+    var rest = str.slice(s, i, n)
+    var bang = false
+    if str.starts_with(rest, "!")
+        bang = true
+        rest = str.slice(rest, 1, str.len(rest))
+    Ex { name: name, bang: bang, arg: str.trim(rest) }
+
+// is_name_end says whether a byte ends the name of a command.
+fn is_name_end(b: Int) -> Bool
+    b == ' ' or b == '!' or b == '\t'
+
+// is_number says whether a name is a number.
+fn is_number(s: Str) -> Bool
+    (str.to_int(s) ?? 0 - 1) >= 0
+
+// run_ex runs the command of a `:` line.
+fn run_ex(var a: TodoApp, text: Str) [fs]
+    let ex = ex_parse(text)
+    let name = ex.name
+    if name == ""
+        return
+    if is_number(name)
+        goto_line(var a, (str.to_int(name) ?? 1) - 1)
+    else if name == "w" or name == "write"
+        write_file(var a, ex.arg)
+    else if name == "q" or name == "quit"
+        quit_app(var a, ex.bang)
+    else if name == "wq" or name == "x" or name == "xit" or name == "exit"
+        write_and_quit(var a, name == "wq")
+    else if name == "e" or name == "edit"
+        edit_file(var a, ex)
+    else if name == "new"
+        add_task(var a, ex.arg)
+    else if name == "done"
+        set_filter(var a, FILTER_DONE, "No done tasks")
+    else if name == "undone"
+        set_filter(var a, FILTER_OPEN, "No open tasks")
+    else if name == "all"
+        set_filter(var a, FILTER_ALL, "")
+    else if name == "sort"
+        sort_tasks(var a)
+    else if name == "help" or name == "h"
+        a.help = true
+    else
+        a.msg = "Not an editor command: " + name
+
+// goto_line puts the cursor on a line on show, counted from zero.
+fn goto_line(var a: TodoApp, line: Int)
+    var l = line
+    if l > a.buf.last_line()
+        l = a.buf.last_line()
+    a.modal = vimstep.set_cursor(a.modal, a.buf, l, 0)
+
+// write_file writes the file.  With no name it is the file that was
+// opened, and the buffer is then the one saved.
+fn write_file(var a: TodoApp, name: Str) [fs]
+    var target = a.path
+    if name != ""
+        target = name
+    let text = todobuf.buf_text(a.buf)
+    if fs.write(target, text)
+        if name == ""
+            todobuf.buf_saved(var a.buf)
+            a.fresh = false
+        a.msg = "\"" + target + "\" " + str.from_int(list.len(a.buf.rows)) + "L, " + str.from_int(str.len(text)) + "B written"
+    else
+        a.msg = "Can't write the file \"" + target + "\""
+
+// quit leaves the program.  A buffer changed since it was written is kept
+// unless the command ended in `!`.
+fn quit_app(var a: TodoApp, bang: Bool)
+    if todobuf.buf_is_changed(a.buf) and not bang
+        a.msg = "No write since the last change (add ! to override)"
+    else
+        a.quit = true
+
+// write_and_quit is `:wq`, which writes always, and `:x`, which writes
+// only a changed buffer.
+fn write_and_quit(var a: TodoApp, always: Bool) [fs]
+    if always or todobuf.buf_is_changed(a.buf) or a.fresh
+        write_file(var a, "")
+    if not todobuf.buf_is_changed(a.buf)
+        a.quit = true
+
+// edit_file reads a file in place of the one on show.  With no name it
+// reads the same file again.
+fn edit_file(var a: TodoApp, ex: Ex) [fs]
+    if todobuf.buf_is_changed(a.buf) and not ex.bang
+        a.msg = "No write since the last change (add ! to override)"
+        return
+    var target = a.path
+    if ex.arg != ""
+        target = ex.arg
+    let next = app_open(target, a.conf, a.buf.high)
+    a.buf = next.buf
+    a.modal = next.modal
+    a.path = next.path
+    a.msg = next.msg
+    a.fresh = next.fresh
+
+// add_task adds a task at the end of the file and puts the cursor on it.
+fn add_task(var a: TodoApp, text: Str)
+    if text == ""
+        a.msg = "Usage: new <text>"
+        return
+    let row = todobuf.buf_add_task(var a.buf, text, a.modal.line, a.modal.col)
+    a.modal = vimstep.set_cursor(a.modal, a.buf, todobuf.buf_line_of(a.buf, row), 0)
+
+// set_filter shows only the open tasks, only the done ones, or all rows.
+// The cursor stays on its row when the row is still on show.
+fn set_filter(var a: TodoApp, filter: Int, none: Str)
+    let row = a.buf.vis[a.modal.line]
+    if todobuf.buf_set_filter(var a.buf, filter)
+        a.modal = vimstep.set_cursor(a.modal, a.buf, todobuf.buf_line_of(a.buf, row), 0)
+    else
+        a.msg = none
+
+// sort_tasks is `:sort`.
+fn sort_tasks(var a: TodoApp)
+    let row = a.buf.vis[a.modal.line]
+    if todobuf.buf_sort(var a.buf, a.modal.line, a.modal.col)
+        a.modal = vimstep.set_cursor(a.modal, a.buf, todobuf.buf_line_of(a.buf, row), 0)
+    else
+        a.msg = "The done tasks are below the open ones already"

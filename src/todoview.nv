@@ -1,0 +1,383 @@
+// todoview.nv — what the screen shows, as a buffer of cells.
+//
+// The screen is a header line, the lines of the file, and a status line.
+// `view_draw` builds the buffer of one frame from the app and the size of
+// the terminal.  It draws the cursor as a cell of its own, inverse in
+// Normal and Visual mode and underlined in Insert, Replace and the command
+// line, so nothing but cells reaches the terminal.
+//
+// A tab is drawn as one space, because the model counts a tab as one
+// column.  A line wider than the window is cut at its right edge, except
+// the line the cursor is on, which is moved left far enough to show the
+// cursor.
+
+use std.list
+use std.str
+use sgr
+use widths
+use tuiarea
+use tuibuf
+use vimtext
+use vimmodal
+use vimedit
+use todorow
+use todobuf
+use todoapp
+
+// The fewest columns of a window the program draws in.
+pub const MIN_COLS = 20
+
+// The fewest rows of a window the program draws in: the header, two lines
+// of the file and the status line.
+pub const MIN_ROWS = 4
+
+// ── Styles ──────────────────────────────────────────────────────────
+
+fn plain() -> SgrAttrs
+    sgr.attrs_default()
+
+fn dimmed() -> SgrAttrs
+    sgr.set_dim(sgr.attrs_default(), true)
+
+fn struck() -> SgrAttrs
+    sgr.set_strike(dimmed(), true)
+
+fn bar() -> SgrAttrs
+    sgr.set_inverse(plain(), true)
+
+fn selected() -> SgrAttrs
+    sgr.set_bg(plain(), AnsiIndexed(24))
+
+fn block() -> SgrAttrs
+    sgr.set_inverse(plain(), true)
+
+fn underlined() -> SgrAttrs
+    sgr.set_underline(sgr.set_bold(plain(), true), SgrSingleUnderline)
+
+// with_bg is a style on the background of the cursor line.
+fn with_bg(s: SgrAttrs) -> SgrAttrs
+    sgr.set_bg(s, AnsiIndexed(236))
+
+// row_style is the style of a row of this kind.
+fn row_style(kind: Int, on_cursor_line: Bool) -> SgrAttrs
+    let base = if kind == ROW_OPEN
+        plain()
+    else if kind == ROW_DONE
+        struck()
+    else
+        dimmed()
+    if on_cursor_line
+        with_bg(base)
+    else
+        base
+
+// ── Text on the screen ──────────────────────────────────────────────
+
+// shown_of is the text of a row as it is drawn: a tab is one space.
+fn shown_of(cps: [Int]) -> Str
+    var out: [Int] = []
+    for c in cps
+        if c == '\t'
+            list.push(out, ' ')
+        else
+            list.push(out, c)
+    vimtext.encode_utf8(out)
+
+// width_of is the columns a codepoint takes on the screen.
+fn width_of(w: WrapWidth, c: Int) -> Int
+    if c == '\t'
+        1
+    else
+        widths.char_width(w, c)
+
+// x_of is the screen column of a text column of a row, before any shift.
+fn x_of(r: TodoRow, col: Int, w: WrapWidth) -> Int
+    var x = 0
+    var i = 0
+    let n = r.plen + col
+    while i < n and i < list.len(r.cps)
+        x = x + width_of(w, r.cps[i])
+        i = i + 1
+    if n > list.len(r.cps)
+        x = x + n - list.len(r.cps)
+    x
+
+// drop_cols is the codepoints left after the first `cols` columns.
+fn drop_cols(cps: [Int], cols: Int, w: WrapWidth) -> [Int]
+    var x = 0
+    var i = 0
+    while i < list.len(cps) and x < cols
+        x = x + width_of(w, cps[i])
+        i = i + 1
+    cps[i:]
+
+// put writes a string and answers the buffer.
+fn put(b: TuiBuffer, x: Int, y: Int, text: Str, style: SgrAttrs, w: WrapWidth) -> TuiBuffer
+    tuibuf.buffer_set_str(b, x, y, text, style, w).buffer
+
+// fill_row paints a whole row of the screen in one style.
+fn fill_row(b: TuiBuffer, y: Int, cols: Int, style: SgrAttrs, w: WrapWidth) -> TuiBuffer
+    tuibuf.buffer_fill(b, tuiarea.rect(0, y, cols, 1), tuibuf.cell_of(' ', style, w))
+
+// restyle gives a region of the screen a style, keeping the characters.
+fn restyle(b: TuiBuffer, x: Int, y: Int, width: Int, style: SgrAttrs) -> TuiBuffer
+    if width < 1
+        b
+    else
+        tuibuf.buffer_style_region(b, tuiarea.rect(x, y, width, 1), style)
+
+// ── The header and the status line ──────────────────────────────────
+
+// filter_name is how the header names a filter.
+fn filter_name(f: Int) -> Str
+    if f == FILTER_OPEN
+        "  [open]"
+    else if f == FILTER_DONE
+        "  [done]"
+    else
+        ""
+
+// why_text is how the header says why this file was chosen.
+fn why_text(why: Str) -> Str
+    if why == ""
+        ""
+    else
+        " (" + why + ")"
+
+// header_text is the text of the header.
+fn header_text(a: TodoApp) -> Str
+    var s = " " + a.path + why_text(a.why) + "  " + str.from_int(todobuf.buf_open_count(a.buf)) + " open  " + str.from_int(todobuf.buf_done_count(a.buf)) + " done" + filter_name(a.buf.filter)
+    if todobuf.buf_is_changed(a.buf)
+        s = s + "  [+]"
+    s
+
+// mode_text is what the status line says of the mode, as Vim says it.
+pub fn mode_text(mode: Int) -> Str
+    if mode == MODE_INSERT
+        "-- INSERT --"
+    else if mode == MODE_REPLACE
+        "-- REPLACE --"
+    else if mode == MODE_VISUAL
+        "-- VISUAL --"
+    else if mode == MODE_VISUAL_LINE
+        "-- VISUAL LINE --"
+    else
+        ""
+
+// op_text is the keys of an operator.
+fn op_text(op: Int) -> Str
+    if op == OP_DELETE
+        "d"
+    else if op == OP_CHANGE
+        "c"
+    else if op == OP_YANK
+        "y"
+    else if op == OP_SHIFT_RIGHT
+        ">"
+    else if op == OP_SHIFT_LEFT
+        "<"
+    else if op == OP_LOWER
+        "gu"
+    else if op == OP_UPPER
+        "gU"
+    else if op == OP_TOGGLE
+        "g~"
+    else
+        ""
+
+// pending_text is the part of a command typed so far: the register, the
+// count, the operator and the prefix key.
+pub fn pending_text(m: Modal) -> Str
+    var s = ""
+    if m.reg != 0
+        s = "\"" + str.from_char(m.reg)
+    if m.count > 0
+        s = s + str.from_int(m.count)
+    s = s + op_text(m.op)
+    if m.op_count > 0
+        s = s + str.from_int(m.op_count)
+    if m.prefix >= 32 and m.prefix < 127
+        s = s + str.from_char(m.prefix)
+    s
+
+// ruler_text is the line and column of the cursor and how far down the
+// file it is.
+pub fn ruler_text(a: TodoApp) -> Str
+    let n = list.len(a.buf.vis)
+    var pct = 100
+    if n > 1
+        pct = a.modal.line * 100 / (n - 1)
+    str.from_int(a.modal.line + 1) + "," + str.from_int(a.modal.col + 1) + "  " + str.from_int(pct) + "%"
+
+// ── The body ────────────────────────────────────────────────────────
+
+// help_lines is the page `:help` shows.
+pub fn help_lines() -> [Str]
+    [" todo: keys",
+     "",
+     " Normal mode",
+     "   Space          turn the task under the cursor over (a count turns that many)",
+     "   h j k l w b e  move; 0 ^ $ gg G f t ; , and counts as in Vim",
+     "   i a I A o O    insert text; cc S change the text; Esc leaves Insert mode",
+     "   dd yy p P      delete, yank and put whole lines; x D C and the other operators",
+     "   >> <<          indent and dedent a task by two spaces; J joins lines",
+     "   u Ctrl-r .     undo, redo, repeat; v V select",
+     "   / ? n N        search for text",
+     "",
+     " Visual mode",
+     "   Space          turn over every task selected",
+     "   d y > <        delete, yank, indent, dedent",
+     "",
+     " Insert mode",
+     "   Esc Backspace Ctrl-w Ctrl-u; Alt chords from the configuration file",
+     "",
+     " Command line",
+     "   :w :q :q! :wq :x      write, quit",
+     "   :e FILE               edit another file",
+     "   :new TEXT             add a task at the end",
+     "   :done :undone :all    show only done, only open, all",
+     "   :sort                 done tasks below open ones",
+     "   :N                    go to line N",
+     "",
+     " Press any key to go back."]
+
+// start_lines is what an empty file shows.
+fn start_lines(a: TodoApp) -> [Str]
+    [" No tasks yet.",
+     "",
+     " :new TEXT   adds a task.    :help   lists the keys.    :q   quits.",
+     "",
+     " The file is " + a.path + why_text(a.why) + ".",
+     " With no argument the program reads the first of todo.md, TODO.md,",
+     " todo.txt and TODO.txt in the current folder, then \$TODO_FILE,",
+     " then ~/todo.md.  The file is created by the first :w."]
+
+// draw_lines writes lines of text from row `y` downward.
+fn draw_lines(b: TuiBuffer, lines: [Str], y: Int, last: Int, style: SgrAttrs,
+              w: WrapWidth) -> TuiBuffer
+    var out = b
+    for i in 0..list.len(lines)
+        if y + i <= last
+            out = put(out, 0, y + i, lines[i], style, w)
+    out
+
+// shift_of is how far the cursor line is moved left to show the cursor.
+fn shift_of(a: TodoApp, cols: Int, w: WrapWidth) -> Int
+    let x = x_of(todobuf.buf_row_at(a.buf, a.modal.line), a.modal.col, w)
+    if x >= cols
+        x - cols + 1
+    else
+        0
+
+// draw_file writes the rows on show, the selection and the cursor.
+fn draw_file(b0: TuiBuffer, a: TodoApp, cols: Int, first: Int, last: Int, w: WrapWidth) -> TuiBuffer
+    var b = b0
+    let shift = shift_of(a, cols, w)
+    let n = list.len(a.buf.vis)
+    for y in first..=last
+        let l = a.buf.top + y - first
+        if l < n
+            let r = todobuf.buf_row_at(a.buf, l)
+            let on = l == a.modal.line
+            let style = row_style(r.kind, on)
+            if on
+                b = fill_row(b, y, cols, style, w)
+            let cps = if on and shift > 0
+                drop_cols(r.cps, shift, w)
+            else
+                r.cps
+            b = put(b, 0, y, shown_of(cps), style, w)
+    b = draw_selection(b, a, cols, first, last, shift, w)
+    draw_cursor(b, a, cols, first, last, shift, w)
+
+// draw_selection gives the selected text the style of a selection.
+fn draw_selection(b0: TuiBuffer, a: TodoApp, cols: Int, first: Int, last: Int, shift: Int,
+                  w: WrapWidth) -> TuiBuffer
+    var b = b0
+    if not vimmodal.is_visual(a.modal.mode)
+        return b
+    let rgn = vimedit.visual_rgn(a.buf,
+        a.modal.mode,
+        vimtext.pos_new(a.modal.anchor_line, a.modal.anchor_col),
+        vimtext.pos_new(a.modal.line, a.modal.col))
+    for y in first..=last
+        let l = a.buf.top + y - first
+        if l >= rgn.sl and l <= rgn.el and l < list.len(a.buf.vis)
+            let r = todobuf.buf_row_at(a.buf, l)
+            var x0 = 0
+            var x1 = cols
+            if not rgn.linewise
+                var c0 = 0
+                if l == rgn.sl
+                    c0 = rgn.sc
+                var c1 = todorow.row_text_len(r) + 1
+                if l == rgn.el
+                    c1 = rgn.ec
+                x0 = x_of(r, c0, w)
+                x1 = x_of(r, c1, w)
+                if l == a.modal.line
+                    x0 = x0 - shift
+                    x1 = x1 - shift
+            if x0 < 0
+                x0 = 0
+            if x1 > cols
+                x1 = cols
+            b = restyle(b, x0, y, x1 - x0, selected())
+    b
+
+// draw_cursor draws the cursor as a cell.
+fn draw_cursor(b: TuiBuffer, a: TodoApp, cols: Int, first: Int, last: Int, shift: Int,
+               w: WrapWidth) -> TuiBuffer
+    if a.cmd_kind >= 0
+        return b
+    let y = first + a.modal.line - a.buf.top
+    let x = x_of(todobuf.buf_row_at(a.buf, a.modal.line), a.modal.col, w) - shift
+    if x < 0 or x >= cols or y < first or y > last
+        return b
+    if a.modal.mode == MODE_INSERT or a.modal.mode == MODE_REPLACE
+        restyle(b, x, y, 1, underlined())
+    else
+        restyle(b, x, y, 1, block())
+
+// ── The frame ───────────────────────────────────────────────────────
+
+// draw_status writes the status line.
+fn draw_status(b0: TuiBuffer, a: TodoApp, cols: Int, y: Int, w: WrapWidth) -> TuiBuffer
+    var b = b0
+    if a.cmd_kind >= 0
+        let lead = if a.cmd_kind == CMDLINE_EX
+            ":"
+        else if a.cmd_kind == CMDLINE_SEARCH_FORWARD
+            "/"
+        else
+            "?"
+        let line = lead + vimtext.encode_utf8(a.cmd)
+        b = put(b, 0, y, line, plain(), w)
+        return restyle(b, widths.str_width(w, line), y, 1, block())
+    var left = a.msg
+    if left == ""
+        left = mode_text(a.modal.mode)
+    b = put(b, 0, y, left, plain(), w)
+    let right = pending_text(a.modal) + "  " + ruler_text(a)
+    let rw = widths.str_width(w, right)
+    if rw < cols
+        b = put(b, cols - rw, y, right, plain(), w)
+    b
+
+// view_draw is the frame for a window of `cols` columns and `rows` rows.
+pub fn view_draw(a: TodoApp, cols: Int, rows: Int) -> TuiBuffer
+    let w = widths.unicode_width()
+    var b = tuibuf.buffer_new(tuiarea.rect(0, 0, cols, rows))
+    if cols < MIN_COLS or rows < MIN_ROWS
+        return put(b, 0, 0, "window too small", plain(), w)
+    b = fill_row(b, 0, cols, bar(), w)
+    b = put(b, 0, 0, header_text(a), bar(), w)
+    let first = 1
+    let last = rows - 2
+    if a.help
+        b = draw_lines(b, help_lines(), first, last, plain(), w)
+    else
+        b = draw_file(b, a, cols, first, last, w)
+        if a.fresh and list.len(a.buf.rows) == 1 and todorow.row_text_len(a.buf.rows[0]) == 0
+            b = draw_lines(b, start_lines(a), first + 2, last, dimmed(), w)
+    draw_status(b, a, cols, rows - 1, w)

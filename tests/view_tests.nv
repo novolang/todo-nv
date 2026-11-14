@@ -1,0 +1,297 @@
+// view_tests.nv — the frames the program draws, read back as text and as
+// the style of single cells.
+
+use std.list
+use std.str
+use std.test
+use sgr
+use tuibuf
+use vimkey
+use vimmodal
+use todoapp
+use todoview
+use todoconf
+
+fn app_of(text: Str) -> TodoApp
+    todoapp.app_from_text("todo.md", text, true, todoconf.conf_empty(), 10)
+
+fn type_keys(var a: TodoApp, keys: Str) [fs]
+    for k in vimkey.keys_of(keys)
+        todoapp.app_key(var a, k)
+
+fn frame(a: TodoApp, cols: Int, rows: Int) -> TuiBuffer
+    todoview.view_draw(a, cols, rows)
+
+fn rows_of(a: TodoApp, cols: Int, rows: Int) -> [Str]
+    var out: [Str] = []
+    for line in tuibuf.buffer_text(frame(a, cols, rows))
+        list.push(out, str.trim_end(line))
+    out
+
+fn cell(b: TuiBuffer, x: Int, y: Int) -> TuiCell
+    tuibuf.buffer_get(b, x, y) ?? tuibuf.blank_cell()
+
+fn bg_index(c: TuiCell) -> Int
+    match c.style.bg
+        AnsiIndexed(i) =>
+            i
+        _              =>
+            0 - 1
+
+fn mixed() -> Str
+    "# Home\n- [ ] alpha\n- [x] beta\n"
+
+@test
+fn test_a_frame_is_a_header_the_lines_and_a_status_line() [io, fs]
+    let a = app_of(mixed())
+    let r = rows_of(a, 40, 8)
+    test.assert_eq(list.len(r), 8)
+    test.assert_eq(r[0], " todo.md  1 open  1 done")
+    test.assert_eq(r[1], "# Home")
+    test.assert_eq(r[2], "- [ ] alpha")
+    test.assert_eq(r[3], "- [x] beta")
+    test.assert_eq(r[4], "")
+    test.assert(str.starts_with(r[7], "\"todo.md\" 3L"))
+    test.assert(str.ends_with(r[7], "1,1  0%"))
+
+@test
+fn test_the_header_says_why_the_file_was_chosen_and_whether_it_changed() [io, fs]
+    var a = app_of(mixed())
+    a.why = "current folder"
+    test.assert_eq(rows_of(a, 60, 8)[0], " todo.md (current folder)  1 open  1 done")
+    type_keys(var a, "j<Space>")
+    test.assert_eq(rows_of(a, 60, 8)[0], " todo.md (current folder)  0 open  2 done  [+]")
+    type_keys(var a, ":done<CR>")
+    test.assert_eq(rows_of(a, 60, 8)[0], " todo.md (current folder)  0 open  2 done  [done]  [+]")
+    type_keys(var a, ":all<CR>j<Space>:undone<CR>")
+    test.assert_eq(rows_of(a, 60, 8)[0], " todo.md (current folder)  1 open  1 done  [open]  [+]")
+    type_keys(var a, ":all<CR>")
+    test.assert_eq(rows_of(a, 60, 8)[0], " todo.md (current folder)  1 open  1 done  [+]")
+
+@test
+fn test_the_header_is_a_bar_and_the_cursor_is_a_cell() [io, fs]
+    let a = app_of(mixed())
+    let b = frame(a, 40, 8)
+    test.assert(cell(b, 3, 0).style.inverse)
+    test.assert(cell(b, 39, 0).style.inverse)
+    test.case("the cursor is inverse in Normal mode")
+    test.assert(cell(b, 0, 1).style.inverse)
+    test.assert(cell(b, 1, 1).style.inverse == false)
+    test.case("the cursor line has a background")
+    test.assert_eq(bg_index(cell(b, 10, 1)), 236)
+    test.assert_eq(bg_index(cell(b, 10, 2)), 0 - 1)
+
+@test
+fn test_task_states_have_their_styles() [io, fs]
+    let a = app_of(mixed())
+    let b = frame(a, 40, 8)
+    test.case("a note is dim")
+    test.assert(cell(b, 2, 1).style.dim)
+    test.case("an open task is plain")
+    test.assert(cell(b, 2, 2).style.dim == false)
+    test.assert(cell(b, 2, 2).style.strike == false)
+    test.case("a done task is dim and struck through")
+    test.assert(cell(b, 8, 3).style.dim)
+    test.assert(cell(b, 8, 3).style.strike)
+
+@test
+fn test_the_cursor_is_underlined_in_insert_mode() [io, fs]
+    var a = app_of(mixed())
+    type_keys(var a, "jlli")
+    let b = frame(a, 40, 8)
+    test.assert(cell(b, 8, 2).style.underline != SgrNoUnderline)
+    test.assert(cell(b, 8, 2).style.inverse == false)
+    test.case("the mode is named")
+    let status = rows_of(a, 40, 8)[7]
+    test.assert(str.starts_with(status, "-- INSERT --"))
+    test.assert(str.ends_with(status, "2,3  50%"))
+
+@test
+fn test_the_status_line_names_the_mode() [io, fs]
+    test.assert_eq(todoview.mode_text(MODE_INSERT), "-- INSERT --")
+    test.assert_eq(todoview.mode_text(MODE_REPLACE), "-- REPLACE --")
+    test.assert_eq(todoview.mode_text(MODE_VISUAL), "-- VISUAL --")
+    test.assert_eq(todoview.mode_text(MODE_VISUAL_LINE), "-- VISUAL LINE --")
+    test.assert_eq(todoview.mode_text(MODE_NORMAL), "")
+    var a = app_of(mixed())
+    type_keys(var a, "R")
+    test.assert(str.starts_with(rows_of(a, 40, 8)[7], "-- REPLACE --"))
+    type_keys(var a, "<Esc>v")
+    test.assert(str.starts_with(rows_of(a, 40, 8)[7], "-- VISUAL --"))
+    type_keys(var a, "<Esc>V")
+    test.assert(str.starts_with(rows_of(a, 40, 8)[7], "-- VISUAL LINE --"))
+
+@test
+fn test_the_status_line_shows_what_is_typed_so_far() [io, fs]
+    var a = app_of(mixed())
+    type_keys(var a, "2d")
+    test.assert_eq(todoview.pending_text(a.modal), "2d")
+    test.assert(str.contains(rows_of(a, 40, 8)[7], "2d"))
+    type_keys(var a, "<Esc>\"a")
+    test.assert_eq(todoview.pending_text(a.modal), "\"a")
+    type_keys(var a, "<Esc>d3")
+    test.assert_eq(todoview.pending_text(a.modal), "d3")
+    type_keys(var a, "<Esc>g")
+    test.assert_eq(todoview.pending_text(a.modal), "g")
+    type_keys(var a, "<Esc>")
+    test.assert_eq(todoview.pending_text(a.modal), "")
+    for keys in ["c", "y", ">", "<", "gu", "gU", "g~"]
+        test.case(keys)
+        var b = app_of(mixed())
+        type_keys(var b, keys)
+        test.assert_eq(todoview.pending_text(b.modal), keys)
+
+@test
+fn test_a_message_replaces_the_mode() [io, fs]
+    var a = app_of(mixed())
+    type_keys(var a, ":nonsense<CR>")
+    test.assert(str.starts_with(rows_of(a, 60, 8)[7], "Not an editor command: nonsense"))
+
+@test
+fn test_the_command_line_is_drawn_with_a_cursor() [io, fs]
+    var a = app_of(mixed())
+    type_keys(var a, ":wq")
+    let b = frame(a, 40, 8)
+    test.assert_eq(rows_of(a, 40, 8)[7], ":wq")
+    test.assert(cell(b, 3, 7).style.inverse)
+    test.case("the cursor of the text is not drawn")
+    test.assert(cell(b, 0, 1).style.inverse == false)
+    type_keys(var a, "<Esc>/fish")
+    test.assert_eq(rows_of(a, 40, 8)[7], "/fish")
+    type_keys(var a, "<Esc>?x")
+    test.assert_eq(rows_of(a, 40, 8)[7], "?x")
+
+@test
+fn test_a_selection_has_a_background() [io, fs]
+    var a = app_of("- [ ] one two\n- [ ] three four\n- [ ] five\n")
+    type_keys(var a, "wvjl")
+    let b = frame(a, 40, 8)
+    test.case("the first line from the start of the selection, with the break")
+    test.assert_eq(bg_index(cell(b, 9, 1)), 0 - 1)
+    test.assert_eq(bg_index(cell(b, 10, 1)), 24)
+    test.assert_eq(bg_index(cell(b, 13, 1)), 24)
+    test.case("the second line up to the cursor")
+    test.assert_eq(bg_index(cell(b, 7, 2)), 24)
+    test.assert(cell(b, 11, 2).style.inverse)
+    test.assert_eq(bg_index(cell(b, 12, 2)), 236)
+    test.case("lines selected as lines are painted whole")
+    type_keys(var a, "<Esc>Vj")
+    let c = frame(a, 40, 8)
+    test.assert_eq(bg_index(cell(c, 30, 1)), 0 - 1)
+    test.assert_eq(bg_index(cell(c, 30, 2)), 24)
+    test.assert_eq(bg_index(cell(c, 30, 3)), 24)
+    test.case("a selection that ends with the line includes the break")
+    type_keys(var a, "<Esc>gg\$v\$")
+    let d = frame(a, 40, 8)
+    test.assert_eq(bg_index(cell(d, 12, 1)), 24)
+    test.assert(cell(d, 13, 1).style.inverse)
+
+@test
+fn test_the_help_page_replaces_the_lines() [io, fs]
+    var a = app_of(mixed())
+    type_keys(var a, ":help<CR>")
+    let r = rows_of(a, 100, 40)
+    test.assert_eq(r[1], " todo: keys")
+    test.assert(str.contains(r[4], "Space"))
+    test.assert(str.starts_with(r[0], " todo.md"))
+    test.assert_eq(r[list.len(todoview.help_lines())], " Press any key to go back.")
+    test.case("a short window shows the first lines")
+    let short = rows_of(a, 100, 6)
+    test.assert_eq(list.len(short), 6)
+    test.assert_eq(short[4], "   Space          turn the task under the cursor over (a count turns that many)")
+
+@test
+fn test_an_empty_new_file_shows_where_it_is_and_why() [io, fs]
+    var a = todoapp.app_from_text("/home/user/todo.md", "", false, todoconf.conf_empty(), 10)
+    a.why = "default"
+    let r = rows_of(a, 100, 14)
+    test.assert_eq(r[0], " /home/user/todo.md (default)  0 open  0 done")
+    test.assert_eq(r[3], " No tasks yet.")
+    test.assert(str.contains(r[7], "/home/user/todo.md (default)"))
+    test.assert(str.contains(r[8], "todo.md, TODO.md,"))
+    test.assert(str.contains(r[9], "todo.txt and TODO.txt in the current folder"))
+    test.assert(str.contains(r[10], "~/todo.md"))
+    test.case("a file that is there and empty shows no hints")
+    let b = todoapp.app_from_text("todo.md", "", true, todoconf.conf_empty(), 10)
+    test.assert_eq(rows_of(b, 100, 14)[3], "")
+    test.case("neither does a new file that has a line")
+    var c = todoapp.app_from_text("todo.md", "", false, todoconf.conf_empty(), 10)
+    type_keys(var c, ":new x<CR>")
+    test.assert_eq(rows_of(c, 100, 14)[3], "")
+    test.case("a window too short for the hints draws what fits")
+    test.assert_eq(list.len(rows_of(a, 100, 5)), 5)
+
+@test
+fn test_a_window_that_is_too_small_says_so() [io, fs]
+    let a = app_of(mixed())
+    test.assert_eq(rows_of(a, 19, 8)[0], "window too small")
+    test.assert_eq(rows_of(a, 40, 3)[0], "window too small")
+    test.assert(str.starts_with(rows_of(a, 20, 4)[0], " todo.md  1 open"))
+
+@test
+fn test_a_tab_is_one_column_and_a_wide_character_is_two() [io, fs]
+    var a = app_of("- [ ] a\tb\n- [ ] 世界x\n")
+    let r = rows_of(a, 40, 8)
+    test.assert_eq(r[1], "- [ ] a b")
+    test.assert_eq(r[2], "- [ ] 世界x")
+    test.case("the cursor sits after the wide characters")
+    type_keys(var a, "jlll")
+    let b = frame(a, 40, 8)
+    test.assert(cell(b, 10, 2).style.inverse)
+    test.case("a column past the end of the line is counted too")
+    var c = app_of("- [ ] ab\n")
+    type_keys(var c, "A")
+    test.assert(cell(frame(c, 40, 8), 8, 1).style.underline != SgrNoUnderline)
+
+@test
+fn test_the_cursor_line_moves_left_to_show_the_cursor() [io, fs]
+    var a = app_of("- [ ] 0123456789abcdefghijklmnopqrstuvwxyz\n- [ ] short\n")
+    type_keys(var a, "$")
+    let r = rows_of(a, 24, 8)
+    test.assert_eq(r[1], "cdefghijklmnopqrstuvwxyz")
+    test.case("the other lines are cut at the edge")
+    type_keys(var a, "j")
+    test.assert_eq(rows_of(a, 24, 8)[1], "- [ ] 0123456789abcdefgh")
+    test.case("a wide character may be cut at the shift")
+    var b = app_of("- [ ] 世界世界世界世界世界世界世界世界\n")
+    type_keys(var b, "$")
+    test.assert(str.len(rows_of(b, 24, 8)[1]) > 0)
+
+@test
+fn test_a_tab_before_the_cursor_is_one_column() [io, fs]
+    var a = app_of("- [ ] a\tb\n")
+    type_keys(var a, "\$")
+    test.assert(cell(frame(a, 40, 8), 8, 1).style.inverse)
+
+@test
+fn test_a_selection_is_cut_at_the_edges_of_the_window() [io, fs]
+    var a = app_of("- [ ] 0123456789abcdefghijklmnopqrstuvwxyz\n")
+    type_keys(var a, "vl\$")
+    let b = frame(a, 24, 8)
+    test.case("it is moved with the line and cut at the left edge")
+    test.assert_eq(bg_index(cell(b, 0, 1)), 24)
+    test.case("a selection from the start reaches past the right edge of the other lines")
+    var c = app_of("- [ ] 0123456789abcdefghijklmnopqrstuvwxyz\n- [ ] x\n")
+    type_keys(var c, "vj")
+    let d = frame(c, 24, 8)
+    test.assert_eq(bg_index(cell(d, 23, 1)), 24)
+
+@test
+fn test_the_window_shows_the_lines_from_the_top() [io, fs]
+    var parts: [Str] = []
+    for i in 0..30
+        list.push(parts, "- [ ] task " + str.from_int(i))
+    var a = app_of(str.join(parts, "\n") + "\n")
+    todoapp.app_resize(var a, 6)
+    type_keys(var a, "G")
+    let r = rows_of(a, 40, 8)
+    test.assert_eq(r[1], "- [ ] task 24")
+    test.assert_eq(r[6], "- [ ] task 29")
+    test.assert(cell(frame(a, 40, 8), 6, 6).style.inverse)
+    test.assert(str.ends_with(r[7], "30,1  100%"))
+    test.case("a cursor line out of the window draws no cursor")
+    var b = app_of(str.join(parts, "\n") + "\n")
+    todoapp.app_resize(var b, 6)
+    b.buf.top = 10
+    let c = frame(b, 40, 8)
+    test.assert(cell(c, 6, 1).style.inverse == false)

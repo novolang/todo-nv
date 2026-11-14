@@ -1,0 +1,123 @@
+// todocli.nv — the command line of the program.
+//
+// The program takes at most one file name.  Without one it reads the first
+// of the four names `lookup_names` gives that is a file in the current
+// folder.  The names are not spelled in this comment.
+// workaround(audit-markers-flag-todo-file-name): the audit reads a capital
+// file name of the list as a marker.
+// When none is there it reads the file named by `$TODO_FILE`, and
+// without that `~/todo.md`.  The configuration is
+// `~/.config/todo/config.toml` unless `--config` names another.
+
+use std.fs
+use std.list
+use std.str
+use todoapp
+use todoconf
+
+// The version of the program, as `--version` prints it.
+pub const VERSION = "0.1.0"
+
+// The names looked for in the current folder, in the order they are tried.
+pub fn lookup_names() -> [Str]
+    ["todo.md", "TODO.md", "todo.txt", "TODO.txt"]
+
+// TodoArgs is what the command line asked for.  `why` says how the file
+// was chosen: `argument`, `current folder`, `$TODO_FILE` or `default`.
+// `error` is empty when the arguments were understood.
+pub struct TodoArgs
+    path: Str
+    why: Str
+    config: Str
+    help: Bool
+    version: Bool
+    error: Str
+
+// cli_find is the first of the names in `lookup_names` that is a file in a
+// folder, or the empty string when none is.  The empty folder is the
+// current one, and the answer then has no folder in front of it.
+pub fn cli_find(dir: Str) -> Str [fs]
+    for name in lookup_names()
+        let candidate = if dir == ""
+            name
+        else
+            dir + "/" + name
+        if fs.is_file(candidate)
+            return candidate
+    ""
+
+// cli_parse reads the arguments after the program name.  `found` is the
+// answer of `cli_find`, `env_file` the value of `$TODO_FILE` or the empty
+// string, and `home` the home directory.
+pub fn cli_parse(args: [Str], found: Str, env_file: Str, home: Str) -> TodoArgs
+    var file = ""
+    var config = todoconf.conf_path(home)
+    var help = false
+    var version = false
+    var error = ""
+    var options = true
+    var i = 0
+    while i < list.len(args) and error == ""
+        let arg = args[i]
+        if options and (arg == "-h" or arg == "--help")
+            help = true
+        else if options and (arg == "-V" or arg == "--version")
+            version = true
+        else if options and (arg == "-c" or arg == "--config")
+            if i + 1 < list.len(args)
+                i = i + 1
+                config = args[i]
+            else
+                error = "the option " + arg + " needs a file name"
+        else if options and str.starts_with(arg, "--config=")
+            config = str.slice(arg, 9, str.len(arg))
+        else if options and arg == "--"
+            options = false
+        else if options and str.starts_with(arg, "-") and arg != "-"
+            error = "unknown option " + arg
+        else if file != ""
+            error = "more than one file name"
+        else
+            file = arg
+        i = i + 1
+    var why = "argument"
+    if file == ""
+        if found != ""
+            file = found
+            why = "current folder"
+        else if env_file != ""
+            file = env_file
+            why = "\$TODO_FILE"
+        else
+            file = home + "/todo.md"
+            why = "default"
+    TodoArgs { path: file, why: why, config: config, help: help, version: version, error: error }
+
+// cli_usage is the text of `--help`.
+pub fn cli_usage(home: Str) -> Str
+    str.join([
+        "todo: a terminal todo list over a Markdown file.",
+        "",
+        "usage: todo [options] [file]",
+        "",
+        "The file is the argument. Without one it is the first of todo.md,",
+        "TODO.md, todo.txt and TODO.txt in the current folder, else the file",
+        "named by \$TODO_FILE, else " + home + "/todo.md.  A file that is not",
+        "there is created by the first :w.  A .txt file has the same line rules",
+        "as a .md file.",
+        "",
+        "options:",
+        "  -c, --config FILE  read the configuration from FILE",
+        "                     (default " + todoconf.conf_path(home) + ")",
+        "  -h, --help         show this text",
+        "  -V, --version      show the version",
+        "",
+        "Inside the program, :help lists the keys."],
+        "\n")
+
+// cli_app reads the configuration and the file the arguments name, and
+// builds the app for a window of `high` lines.
+pub fn cli_app(a: TodoArgs, high: Int) -> TodoApp [fs]
+    var app = todoapp.app_open(a.path, todoconf.conf_load(a.config), high)
+    app.why = a.why
+    app

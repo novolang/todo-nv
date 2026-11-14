@@ -1,0 +1,846 @@
+// todobuf.nv — the lines of the file, read as a text by vim-motions-nv and
+// changed by the actions it answers.
+//
+// A `TodoBuf` is a list of rows and a list of the rows on show.  Every line
+// number in this module that a step or an action carries is a line of the
+// rows on show, and `vis` maps it to a row.  With the filter `FILTER_ALL`
+// every row is on show.  The text a step reads for a task is the text after
+// its prefix, so the cursor cannot enter the prefix.
+//
+// The buffer keeps the undo stack, as the model leaves it to the host.
+// Each step of it is the list of rows as they were, and a row is never
+// changed in place, so a step costs one pointer per row.
+//
+// A register holds text, and a task put back from a register must be a
+// task again.  The buffer keeps the rows that were deleted or yanked a
+// line at a time beside the text the model stored for them, and a put of
+// the same text brings the rows back.
+
+use std.list
+use std.str
+use vimtext
+use vimmodal
+use vimscroll
+use vimstep
+use todorow
+
+// Every row is on show.
+pub const FILTER_ALL = 0
+// Only the open tasks are on show.
+pub const FILTER_OPEN = 1
+// Only the done tasks are on show.
+pub const FILTER_DONE = 2
+
+// The most steps of undo kept.
+const UNDO_DEPTH = 200
+
+// The most deleted or yanked lines kept for a put.
+const CAPTURE_DEPTH = 32
+
+// TodoBuf is the file as a text.
+pub struct TodoBuf
+    var rows: [TodoRow]
+    var vis: [Int]
+    var filter: Int
+    var top: Int
+    var high: Int
+    var final_nl: Bool
+    var bare: Bool
+    var eol: Str
+    var gen: Int
+    var saved_gen: Int
+    var undo: [[TodoRow]]
+    var undo_at: [Int]
+    var redo: [[TodoRow]]
+    var redo_at: [Int]
+    var hint_line: Int
+    var hint_col: Int
+    var restore_line: Int
+    var restore_col: Int
+    var pattern: [Int]
+    var pat_whole: Bool
+    var cap_texts: [[Str]]
+    var cap_rows: [[TodoRow]]
+    var bells: Int
+    var missed: Bool
+
+impl TextView for TodoBuf
+    fn line_count(self) -> Int
+        list.len(self.vis)
+
+    fn line_len(self, line: Int) -> Int
+        todorow.row_text_len(self.rows[self.vis[line]])
+
+    fn char_at(self, line: Int, col: Int) -> Int
+        let r = self.rows[self.vis[line]]
+        r.cps[r.plen + col]
+
+    fn top_line(self) -> Int
+        self.top
+
+    fn height(self) -> Int
+        self.high
+
+// ── Reading and writing the file ────────────────────────────────────
+
+// buf_open is the buffer for the text of a file, shown in a window of
+// `high` lines.  The text is cut at every `\n`.  A `\r` before it belongs
+// to the line ending and is kept with it, and a text that ends in `\n`
+// has no empty last line.  A text with no bytes is one empty line.
+pub fn buf_open(text: Str, high: Int) -> TodoBuf
+    var pieces = str.split(text, "\n")
+    var final_nl = true
+    let n = list.len(pieces)
+    if n > 1 and pieces[n - 1] == ""
+        pieces = pieces[0:n - 1]
+    else
+        final_nl = text == ""
+    var rows: [TodoRow] = []
+    var eol = "\n"
+    var found = false
+    let last = list.len(pieces) - 1
+    for i in 0..list.len(pieces)
+        var piece = pieces[i]
+        var ending = "\n"
+        if i == last and not final_nl
+            ending = ""
+        if str.ends_with(piece, "\r") and ending != ""
+            piece = str.slice(piece, 0, str.len(piece) - 1)
+            ending = "\r\n"
+        if ending != "" and not found
+            eol = ending
+            found = true
+        list.push(rows, todorow.row_of_bytes(piece, ending))
+    var b = TodoBuf { rows: rows, vis: [], filter: FILTER_ALL, top: 0, high: high,
+                      final_nl: final_nl, bare: text == "", eol: eol, gen: 0, saved_gen: 0,
+                      undo: [], undo_at: [], redo: [], redo_at: [], hint_line: 0, hint_col: 0,
+                      restore_line: 0, restore_col: 0, pattern: [], pat_whole: false,
+                      cap_texts: [], cap_rows: [], bells: 0, missed: false }
+    buf_refilter(var b)
+    b
+
+// buf_text is the text of the file as it is written: every row with its
+// ending, a row with none given the ending of the file, and the last row
+// ending the way the file did.
+pub fn buf_text(b: TodoBuf) -> Str
+    let n = list.len(b.rows)
+    if b.bare and n == 1 and row_bytes_of(b.rows[0]) == ""
+        return ""
+    var parts: [Str] = []
+    for i in 0..n
+        let r = b.rows[i]
+        var ending = r.eol
+        if ending == ""
+            ending = b.eol
+        if i == n - 1 and not b.final_nl
+            ending = ""
+        list.push(parts, todorow.row_bytes(r))
+        list.push(parts, ending)
+    str.join(parts, "")
+
+fn row_bytes_of(r: TodoRow) -> Str
+    todorow.row_bytes(r)
+
+// buf_is_changed says whether the buffer differs from the last text it was
+// told was saved.
+pub fn buf_is_changed(b: TodoBuf) -> Bool
+    b.gen != b.saved_gen
+
+// buf_saved records that the text was written.
+pub fn buf_saved(var b: TodoBuf)
+    b.saved_gen = b.gen
+
+// ── The rows on show ────────────────────────────────────────────────
+
+// shown says whether a row of this kind is on show with this filter.
+fn shown(filter: Int, kind: Int) -> Bool
+    filter == FILTER_ALL or filter == kind
+
+// buf_refilter finds the rows on show.  A filter that would show none is
+// dropped.
+pub fn buf_refilter(var b: TodoBuf)
+    var vis: [Int] = []
+    for i in 0..list.len(b.rows)
+        if shown(b.filter, b.rows[i].kind) or b.rows[i].pinned
+            list.push(vis, i)
+    if list.len(vis) == 0
+        b.filter = FILTER_ALL
+        for i in 0..list.len(b.rows)
+            list.push(vis, i)
+    b.vis = vis
+
+// buf_set_filter shows only the rows of a kind.  It answers false and
+// leaves the buffer as it was when no row is of that kind.
+pub fn buf_set_filter(var b: TodoBuf, filter: Int) -> Bool
+    let before = b.filter
+    for i in 0..list.len(b.rows)
+        if b.rows[i].pinned
+            b.rows[i] = todorow.row_pinned(b.rows[i], false)
+    b.filter = filter
+    buf_refilter(var b)
+    if b.filter != filter
+        b.filter = before
+        buf_refilter(var b)
+        return false
+    true
+
+// buf_row_at is the row on a line on show.
+pub fn buf_row_at(b: TodoBuf, line: Int) -> TodoRow
+    b.rows[b.vis[line]]
+
+// buf_line_of is the first line on show at or after a row, or the last
+// line on show when none is.
+pub fn buf_line_of(b: TodoBuf, row: Int) -> Int
+    let n = list.len(b.vis)
+    for i in 0..n
+        if b.vis[i] >= row
+            return i
+    n - 1
+
+// buf_open_count is the number of open tasks.
+pub fn buf_open_count(b: TodoBuf) -> Int
+    var n = 0
+    for r in b.rows
+        if r.kind == ROW_OPEN
+            n = n + 1
+    n
+
+// buf_done_count is the number of done tasks.
+pub fn buf_done_count(b: TodoBuf) -> Int
+    var n = 0
+    for r in b.rows
+        if r.kind == ROW_DONE
+            n = n + 1
+    n
+
+// ── Changing rows ───────────────────────────────────────────────────
+
+// buf_mark begins an undo step.  `line` and `col` are the cursor to put
+// back when the step is taken back.
+pub fn buf_mark(var b: TodoBuf, line: Int, col: Int)
+    list.push(b.undo, list.clone(b.rows))
+    list.push(b.undo_at, line)
+    list.push(b.undo_at, col)
+    b.redo = []
+    b.redo_at = []
+    b.gen = b.gen + 1
+    if list.len(b.undo) > UNDO_DEPTH
+        b.undo = b.undo[1:]
+        b.undo_at = b.undo_at[2:]
+
+// splice_rows replaces the rows `first` to `last` of the file with new
+// ones.  There is at least one new row.
+fn splice_rows(var b: TodoBuf, first: Int, last: Int, repl: [TodoRow])
+    var out: [TodoRow] = []
+    let n = list.len(b.rows)
+    for i in 0..first
+        list.push(out, b.rows[i])
+    for r in repl
+        list.push(out, r)
+    for i in last + 1..n
+        list.push(out, b.rows[i])
+    b.rows = out
+    buf_refilter(var b)
+
+// remove_lines takes away the rows on show on the lines `first` to `last`.
+fn remove_lines(var b: TodoBuf, first: Int, last: Int)
+    var out: [TodoRow] = []
+    var k = first
+    for i in 0..list.len(b.rows)
+        if k <= last and b.vis[k] == i
+            k = k + 1
+        else
+            list.push(out, b.rows[i])
+    if list.len(out) == 0
+        list.push(out, todorow.row_of_cps([], b.eol))
+    b.rows = out
+    buf_refilter(var b)
+
+// split_lines breaks codepoints at newlines.
+fn split_lines(cps: [Int]) -> [[Int]]
+    var out: [[Int]] = []
+    var cur: [Int] = []
+    for c in cps
+        if c == '\n'
+            list.push(out, cur)
+            cur = []
+        else
+            list.push(cur, c)
+    list.push(out, cur)
+    out
+
+// indent_end is the number of blanks that begin a text.
+fn indent_end(cps: [Int]) -> Int
+    var i = 0
+    while i < list.len(cps) and vimtext.is_blank(cps[i])
+        i = i + 1
+    i
+
+// ── Registers: the rows behind a line of text ───────────────────────
+
+// capture remembers the rows on lines `first` to `last` with the text the
+// model stored for them.
+fn capture(var b: TodoBuf, first: Int, last: Int)
+    var texts: [Str] = []
+    var rows: [TodoRow] = []
+    for l in first..=last
+        let r = buf_row_at(b, l)
+        list.push(texts, vimtext.encode_utf8(todorow.row_text(r)))
+        list.push(rows, r)
+    list.push(b.cap_texts, texts)
+    list.push(b.cap_rows, rows)
+    if list.len(b.cap_texts) > CAPTURE_DEPTH
+        b.cap_texts = b.cap_texts[1:]
+        b.cap_rows = b.cap_rows[1:]
+
+// captured_rows is the rows a put of these lines of text brings back: the
+// newest capture whose lines, repeated, are the lines given.  It answers
+// no rows when there is none.
+fn captured_rows(b: TodoBuf, pieces: [Str]) -> [TodoRow]
+    var k = list.len(b.cap_texts) - 1
+    while k >= 0
+        let texts = b.cap_texts[k]
+        let m = list.len(texts)
+        var same = list.len(pieces) % m == 0
+        var i = 0
+        while same and i < list.len(pieces)
+            same = pieces[i] == texts[i % m]
+            i = i + 1
+        if same
+            var out: [TodoRow] = []
+            for rep in 0..list.len(pieces) / m
+                for r in b.cap_rows[k]
+                    list.push(out, r)
+            return out
+        k = k - 1
+    []
+
+// ── Changes the program makes itself ────────────────────────────────
+
+// buf_toggle turns over the tasks on the lines `first` to `last`.  It
+// answers the number of tasks turned over.  A range with no task changes
+// nothing and begins no undo step.  `line` and `col` are the cursor to put
+// back on undo.
+pub fn buf_toggle(var b: TodoBuf, first: Int, last: Int, line: Int, col: Int) -> Int
+    var n = 0
+    for l in first..=last
+        if buf_row_at(b, l).kind != ROW_NOTE
+            n = n + 1
+    if n == 0
+        return 0
+    buf_mark(var b, line, col)
+    for l in first..=last
+        let bi = b.vis[l]
+        b.rows[bi] = todorow.row_toggled(b.rows[bi])
+    buf_refilter(var b)
+    n
+
+// buf_add_task adds an open task with this text after the last row, or in
+// place of the only row when that is empty.  A filter that would hide the
+// task is dropped.  It answers the index of the new row.
+pub fn buf_add_task(var b: TodoBuf, text: Str, line: Int, col: Int) -> Int
+    buf_mark(var b, line, col)
+    let t = todorow.new_task(text, b.eol)
+    var at = 0
+    if list.len(b.rows) == 1 and todorow.row_bytes(b.rows[0]) == ""
+        b.rows[0] = t
+    else
+        list.push(b.rows, t)
+        at = list.len(b.rows) - 1
+    if b.filter == FILTER_DONE
+        b.filter = FILTER_ALL
+    buf_refilter(var b)
+    at
+
+// sort_run puts the open tasks of a run of tasks before the done ones.  A
+// task is kept with the lines below it that are indented deeper than the
+// first task of the run.
+fn sort_run(rows: [TodoRow], first: Int, end: Int, var out: [TodoRow])
+    let base = todorow.indent_of(rows[first])
+    var heads: [Int] = []
+    for x in first..end
+        if x == first or todorow.indent_of(rows[x]) <= base
+            list.push(heads, x)
+    list.push(heads, end)
+    for round in 0..2
+        let want = if round == 0
+            ROW_OPEN
+        else
+            ROW_DONE
+        for g in 0..list.len(heads) - 1
+            if rows[heads[g]].kind == want
+                for x in heads[g]..heads[g + 1]
+                    list.push(out, rows[x])
+
+// buf_sort moves the done tasks of each run of tasks below its open
+// tasks.  It answers false and changes nothing when the rows are in that
+// order already.
+pub fn buf_sort(var b: TodoBuf, line: Int, col: Int) -> Bool
+    var out: [TodoRow] = []
+    let n = list.len(b.rows)
+    var run = 0 - 1
+    for i in 0..=n
+        let is_task = i < n and b.rows[i].kind != ROW_NOTE
+        if is_task and run < 0
+            run = i
+        if not is_task
+            if run >= 0
+                sort_run(b.rows, run, i, var out)
+                run = 0 - 1
+            if i < n
+                list.push(out, b.rows[i])
+    var changed = false
+    for k in 0..n
+        if not same_row(out[k], b.rows[k])
+            changed = true
+    if changed
+        buf_mark(var b, line, col)
+        b.rows = out
+        buf_refilter(var b)
+    changed
+
+// ── The actions ─────────────────────────────────────────────────────
+
+// new_prefix is the prefix of a row opened beside a row: that of an open task
+// with the same blanks and bullet for a task, an open task for a note when
+// no row of the file is a task yet, and none for any other note.
+fn new_prefix(b: TodoBuf, r: TodoRow) -> [Int]
+    if r.kind != ROW_NOTE
+        return todorow.open_prefix(r)
+    for other in b.rows
+        if other.kind != ROW_NOTE
+            return []
+    todorow.new_task("", "").cps[:]
+
+// insert_text puts text at a place of a row's text.  A newline breaks the
+// row there.  A task broken in two keeps its prefix on the row that holds
+// the text that was in front of the break, or on the later row when none
+// was, and every new row is an open task with the same blanks and bullet.
+// In a file with no task, a note broken in two makes open tasks too.
+fn insert_text(var b: TodoBuf, line: Int, col: Int, text: Str)
+    let segs = split_lines(vimtext.decode_utf8(text))
+    let bi = b.vis[line]
+    let r = b.rows[bi]
+    let body = todorow.row_text(r)
+    var c = col
+    if c > list.len(body)
+        c = list.len(body)
+    let head = body[0:c]
+    let tail = body[c:]
+    if list.len(segs) == 1
+        b.rows[bi] = todorow.row_with_text(r, [...head, ...segs[0], ...tail])
+        return
+    let k = list.len(segs)
+    let fresh = new_prefix(b, r)
+    let kept = todorow.row_prefix(r)
+    let moved = list.len(head) == 0 and list.len(segs[0]) == 0 and (r.plen > 0 or list.len(tail) > 0)
+    var repl: [TodoRow] = []
+    for i in 0..k
+        let before = if i == 0
+            head
+        else
+            []
+        let after = if i == k - 1
+            tail
+        else
+            []
+        let own = if i == 0 and not moved or i == k - 1 and moved
+            kept
+        else
+            fresh
+        list.push(repl,
+            todorow.row_pinned(todorow.row_of_cps([...own, ...before, ...segs[i], ...after], r.eol), true))
+    splice_rows(var b, bi, bi, repl)
+
+// delete_span removes a span.
+fn delete_span(var b: TodoBuf, s: Span)
+    if s.linewise
+        capture(var b, s.line, s.end_line)
+        remove_lines(var b, s.line, s.end_line)
+        return
+    let first = b.rows[b.vis[s.line]]
+    let last = buf_row_at(b, s.end_line)
+    if s.col == 0 and s.end_col == todorow.row_text_len(last)
+        capture(var b, s.line, s.end_line)
+    let head = todorow.row_text(first)[0:s.col]
+    let tail = todorow.row_text(last)[s.end_col:]
+    let bi = b.vis[s.line]
+    b.rows[bi] = todorow.row_with_text(first, [...head, ...tail])
+    if s.end_line > s.line
+        remove_lines(var b, s.line + 1, s.end_line)
+
+// replace_chars writes one codepoint over `count` characters.
+fn replace_chars(var b: TodoBuf, line: Int, col: Int, count: Int, ch: Int)
+    let bi = b.vis[line]
+    let r = b.rows[bi]
+    var text = list.clone(todorow.row_text(r))
+    for i in 0..count
+        text[col + i] = ch
+    b.rows[bi] = todorow.row_with_text(r, text)
+
+// join_lines joins `count` lines on show from `line` into one, as `J` and
+// `gJ` do.  The prefixes of the lines after the first are dropped.
+fn join_lines(var b: TodoBuf, line: Int, count: Int, spaces: Bool)
+    let bi = b.vis[line]
+    let r = b.rows[bi]
+    var cur: [Int] = list.clone(todorow.row_text(r))
+    var prev_last = 0
+    if list.len(cur) > 0
+        prev_last = cur[list.len(cur) - 1]
+    var k = 1
+    while k < count and line + k < list.len(b.vis)
+        var piece: [Int] = list.clone(todorow.row_text(buf_row_at(b, line + k)))
+        if spaces
+            piece = piece[indent_end(piece):]
+        var sp: [Int] = []
+        if spaces and list.len(piece) > 0 and list.len(cur) > 0 and piece[0] != ')' and prev_last != '\t' and prev_last != ' '
+            sp = [' ']
+        cur = [...cur, ...sp, ...piece]
+        prev_last = 0
+        if list.len(piece) > 0
+            prev_last = piece[list.len(piece) - 1]
+        k = k + 1
+    b.rows[bi] = todorow.row_with_text(r, cur)
+    if k > 1
+        remove_lines(var b, line + 1, line + k - 1)
+
+// shift_lines moves the tasks on the lines `first` to `last` by `levels`
+// levels of two spaces.  A note is not moved.
+fn shift_lines(var b: TodoBuf, first: Int, last: Int, levels: Int, right: Bool)
+    for l in first..=last
+        let bi = b.vis[l]
+        let r = b.rows[bi]
+        if r.kind != ROW_NOTE
+            if right
+                var pad: [Int] = []
+                for i in 0..2 * levels
+                    list.push(pad, ' ')
+                b.rows[bi] = todorow.row_of_cps([...pad, ...r.cps], r.eol)
+            else
+                var n = 0
+                while n < 2 * levels and n < list.len(r.cps) and r.cps[n] == ' '
+                    n = n + 1
+                if n == 0 and r.cps[0] == '\t'
+                    n = 1
+                if n > 0
+                    b.rows[bi] = todorow.row_of_cps(r.cps[n:], r.eol)
+
+// lower is the lower case of a codepoint.  The letters with a case here
+// are those of ASCII, Latin-1, Greek and Cyrillic.
+fn lower(c: Int) -> Int
+    if c >= 'A' and c <= 'Z' or c >= 0xC0 and c <= 0xDE and c != 0xD7
+        c + 32
+    else if c >= 0x391 and c <= 0x3A9
+        c + 32
+    else if c >= 0x410 and c <= 0x42F
+        c + 32
+    else
+        c
+
+// upper is the upper case of a codepoint.
+fn upper(c: Int) -> Int
+    if c >= 'a' and c <= 'z' or c >= 0xE0 and c <= 0xFE and c != 0xF7
+        c - 32
+    else if c >= 0x3B1 and c <= 0x3C9 and c != 0x3C2
+        c - 32
+    else if c >= 0x430 and c <= 0x44F
+        c - 32
+    else
+        c
+
+// case_of is the codepoint with its case changed.
+fn case_of(c: Int, kind: Int) -> Int
+    if kind == CASE_LOWER
+        lower(c)
+    else if kind == CASE_UPPER
+        upper(c)
+    else if lower(c) != c
+        lower(c)
+    else
+        upper(c)
+
+// case_span changes the case of the characters in a span.
+fn case_span(var b: TodoBuf, s: Span, kind: Int)
+    for l in s.line..=s.end_line
+        let bi = b.vis[l]
+        let r = b.rows[bi]
+        var text = list.clone(todorow.row_text(r))
+        var from = 0
+        var to = list.len(text)
+        if not s.linewise
+            if l == s.line
+                from = s.col
+            if l == s.end_line
+                to = s.end_col
+        for c in from..to
+            text[c] = case_of(text[c], kind)
+        b.rows[bi] = todorow.row_with_text(r, text)
+
+// put_lines puts rows before a line on show, or after the last when the
+// line is beyond it.  The rows are those a capture holds when the text is
+// the text of one, and notes otherwise.
+fn put_lines(var b: TodoBuf, line: Int, text: Str)
+    let pieces = str.split(text, "\n")
+    var repl: [TodoRow] = []
+    for r in captured_rows(b, pieces)
+        list.push(repl, todorow.row_pinned(r, true))
+    if list.len(repl) == 0
+        for p in pieces
+            list.push(repl, todorow.row_pinned(todorow.row_of_bytes(p, b.eol), true))
+    let at = if line < list.len(b.vis)
+        b.vis[line]
+    else
+        b.vis[list.len(b.vis) - 1] + 1
+    splice_rows(var b, at, at - 1, repl)
+
+// buf_apply carries out one action on the text.  The actions that concern
+// the screen, the cursor, the mode or the command line change nothing in
+// the text.
+pub fn buf_apply(var b: TodoBuf, a: Action)
+    match a
+        Delete(s)                              =>
+            delete_span(var b, s)
+        Insert(line, col, text)                =>
+            insert_text(var b, line, col, text)
+        ReplaceChar(line, col, count, c)       =>
+            replace_chars(var b, line, col, count, c)
+        JoinLines(line, count, spaces)         =>
+            join_lines(var b, line, count, spaces)
+        Indent(first, last, levels)            =>
+            shift_lines(var b, first, last, levels, true)
+        Dedent(first, last, levels)            =>
+            shift_lines(var b, first, last, levels, false)
+        ChangeCase(s, kind)                    =>
+            case_span(var b, s, kind)
+        Yank(s)                                =>
+            if s.linewise
+                capture(var b, s.line, s.end_line)
+        Put(line, col, text, linewise)         =>
+            if linewise
+                put_lines(var b, line, text)
+            else
+                insert_text(var b, line, col, text)
+        UndoMark(line, col)                    =>
+            buf_mark(var b, line, col)
+        ScrollBy(n)                            =>
+            var t = b.top + n
+            if t > list.len(b.vis) - 1
+                t = list.len(b.vis) - 1
+            if t < 0
+                t = 0
+            b.top = t
+        ScrollPage(direction, pages)           =>
+            b.top = vimscroll.page_top(b.top, b.high, list.len(b.vis), direction == SCROLL_PAGE_DOWN, pages)
+        Bell                                   =>
+            b.bells = b.bells + 1
+        MoveCursor(line, col)                  =>
+            return
+        Undo                                   =>
+            return
+        Redo                                   =>
+            return
+        SetMode(mode)                          =>
+            return
+        Search(forward, pattern, whole, count) =>
+            return
+        EnterCommandLine(kind, initial)        =>
+            return
+
+// ── Undo and redo ───────────────────────────────────────────────────
+
+// first_diff is the first line at which two lists of rows differ, limited
+// to the lines of the second.
+fn first_diff(a: [TodoRow], b: [TodoRow]) -> Int
+    var i = 0
+    while i < list.len(a) and i < list.len(b) and same_row(a[i], b[i])
+        i = i + 1
+    if i >= list.len(b)
+        i = list.len(b) - 1
+    i
+
+// same_row says whether two rows are the same line.
+fn same_row(a: TodoRow, b: TodoRow) -> Bool
+    a.cps == b.cps and a.eol == b.eol
+
+// undo_rows takes back the last step and answers the row it changed, or -1
+// when there is none.  The cursor the step was made from is left in
+// `restore_line` and `restore_col`.
+fn undo_rows(var b: TodoBuf) -> Int
+    let n = list.len(b.undo)
+    if n == 0
+        return 0 - 1
+    let prev = b.undo[n - 1]
+    b.restore_line = b.undo_at[2 * n - 2]
+    b.restore_col = b.undo_at[2 * n - 1]
+    b.undo = b.undo[0:n - 1]
+    b.undo_at = b.undo_at[0:2 * n - 2]
+    list.push(b.redo, list.clone(b.rows))
+    list.push(b.redo_at, b.hint_line)
+    list.push(b.redo_at, b.hint_col)
+    let at = first_diff(b.rows, prev)
+    b.rows = list.clone(prev)
+    b.gen = b.gen + 1
+    buf_refilter(var b)
+    at
+
+// redo_rows puts back the last step that was taken back.
+fn redo_rows(var b: TodoBuf) -> Int
+    let n = list.len(b.redo)
+    if n == 0
+        return 0 - 1
+    let next = b.redo[n - 1]
+    b.restore_line = b.redo_at[2 * n - 2]
+    b.restore_col = b.redo_at[2 * n - 1]
+    b.redo = b.redo[0:n - 1]
+    b.redo_at = b.redo_at[0:2 * n - 2]
+    list.push(b.undo, list.clone(b.rows))
+    list.push(b.undo_at, b.hint_line)
+    list.push(b.undo_at, b.hint_col)
+    let at = first_diff(b.rows, next)
+    b.rows = list.clone(next)
+    b.gen = b.gen + 1
+    buf_refilter(var b)
+    at
+
+// place_after_undo puts the cursor where an undo or a redo leaves it: where
+// the step was made from when that line is the one that changed, and on the
+// first character of the changed line otherwise.
+fn place_after_undo(b: TodoBuf, m: Modal, row: Int) -> Modal
+    let line = buf_line_of(b, row)
+    if line == b.restore_line
+        vimstep.set_cursor(m, b, line, b.restore_col)
+    else
+        vimstep.set_cursor(m, b, line, 0)
+
+// ── Search ──────────────────────────────────────────────────────────
+
+// TodoHit is where a search ended.
+pub @value
+struct TodoHit
+    found: Bool
+    line: Int
+    col: Int
+
+// is_word_at says whether the character at a place is a keyword character.
+fn is_word_at(b: TodoBuf, line: Int, col: Int) -> Bool
+    col >= 0 and col < b.line_len(line) and vimtext.is_word_char(b.char_at(line, col))
+
+// matches_at says whether the pattern is in the text at a place.
+fn matches_at(b: TodoBuf, line: Int, col: Int, pat: [Int], whole: Bool) -> Bool
+    let n = list.len(pat)
+    if col + n > b.line_len(line)
+        return false
+    let r = b.rows[b.vis[line]]
+    var i = 0
+    while i < n
+        if r.cps[r.plen + col + i] != pat[i]
+            return false
+        i = i + 1
+    if whole
+        return not is_word_at(b, line, col - 1) and not is_word_at(b, line, col + n)
+    true
+
+// scan_line is the column of the first match of the pattern on a line from
+// column `from` to column `to`, in the direction of the search, or -1.
+fn scan_line(b: TodoBuf, line: Int, from: Int, to: Int, forward: Bool, pat: [Int],
+             whole: Bool) -> Int
+    if forward
+        var c = from
+        while c <= to
+            if matches_at(b, line, c, pat, whole)
+                return c
+            c = c + 1
+    else
+        var c = from
+        while c >= to
+            if matches_at(b, line, c, pat, whole)
+                return c
+            c = c - 1
+    0 - 1
+
+// find_once is the next match from a place, wrapping around the text.
+fn find_once(b: TodoBuf, line: Int, col: Int, forward: Bool, pat: [Int], whole: Bool) -> TodoHit
+    let n = list.len(b.vis)
+    for step in 0..=n
+        var found = 0 - 1
+        if forward
+            let l = (line + step) % n
+            let from = if step == 0
+                col + 1
+            else
+                0
+            let to = if step == n
+                col
+            else
+                b.line_len(l) - 1
+            found = scan_line(b, l, from, to, true, pat, whole)
+            if found >= 0
+                return TodoHit { found: true, line: l, col: found }
+        else
+            let l = (line + n - step % n) % n
+            let from = if step == 0
+                col - 1
+            else
+                b.line_len(l) - 1
+            let to = if step == n
+                col
+            else
+                0
+            found = scan_line(b, l, from, to, false, pat, whole)
+            if found >= 0
+                return TodoHit { found: true, line: l, col: found }
+    TodoHit { found: false, line: 0, col: 0 }
+
+// buf_search finds the `count`th match of a pattern from a place, wrapping
+// around the text.  An empty pattern is the last pattern searched for.
+pub fn buf_search(var b: TodoBuf, line: Int, col: Int, forward: Bool, pattern: Str, whole: Bool,
+                  count: Int) -> TodoHit
+    var pat = vimtext.decode_utf8(pattern)
+    var w = whole
+    if list.len(pat) == 0
+        pat = b.pattern
+        w = b.pat_whole
+    else
+        b.pattern = pat
+        b.pat_whole = whole
+    if list.len(pat) == 0
+        return TodoHit { found: false, line: 0, col: 0 }
+    var hit = TodoHit { found: false, line: line, col: col }
+    var left = count
+    while left > 0
+        hit = find_once(b, hit.line, hit.col, forward, pat, w)
+        if not hit.found
+            return hit
+        left = left - 1
+    hit
+
+// ── Applying the answer of a step ───────────────────────────────────
+
+// buf_apply_all applies the actions of a step to the text, and answers the
+// state with its cursor placed after an undo or a redo.  A search is
+// answered at once and what the answer asks is applied in turn.  `missed`
+// says whether a search found nothing.
+pub fn buf_apply_all(var b: TodoBuf, m0: Modal, acts: [Action]) -> Modal
+    var m = m0
+    b.missed = false
+    for a in acts
+        match a
+            Undo                                   =>
+                let at = undo_rows(var b)
+                if at >= 0
+                    m = place_after_undo(b, m, at)
+            Redo                                   =>
+                let at = redo_rows(var b)
+                if at >= 0
+                    m = place_after_undo(b, m, at)
+            Search(forward, pattern, whole, count) =>
+                let hit = buf_search(var b, m.line, m.col, forward, pattern, whole, count)
+                let answer = if hit.found
+                    vimstep.search_found(m, b, hit.line, hit.col)
+                else
+                    vimstep.search_failed(m, b)
+                m = buf_apply_all(var b, answer.modal, answer.actions)
+                b.missed = not hit.found
+            _                                      =>
+                buf_apply(var b, a)
+    m

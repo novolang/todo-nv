@@ -1,0 +1,246 @@
+// file_tests.nv — the file as rows: what a line is, and that a file read and
+// written again is the same bytes.
+//
+// Each fixture is one file of the kinds a todo list may be: empty, a plain
+// list, nested lists under headings and notes, Windows line endings, a
+// last line with no ending, mixed endings, bytes that are not UTF-8, and
+// lines that look like tasks and are not.
+
+use std.fs
+use std.list
+use std.str
+use std.test
+use vimkey
+use todorow
+use todobuf
+use todoapp
+use todoconf
+
+// fixture_names is the name of every fixture.
+fn fixture_names() -> [Str]
+    ["empty", "newline", "plain", "nested", "crlf", "no_final_newline", "mixed", "latin1",
+     "unicode", "tabs", "blank_lines", "not_tasks", "big"]
+
+// fixture_text is the text of a fixture.
+fn fixture_text(name: Str) -> Str
+    if name == "empty"
+        ""
+    else if name == "newline"
+        "\n"
+    else if name == "plain"
+        "- [ ] buy milk\n- [x] pay rent\n- [ ] call mom\n"
+    else if name == "nested"
+        "# Home\n\n- [ ] groceries\n  - [ ] milk\n  - [x] eggs\n* [x] star bullet\n+ [ ] plus bullet\n\nNotes: nothing here.\n\n## Work\n\n- [ ] report\n    an indented note\n- [X] upper case x\n"
+    else if name == "crlf"
+        "# Title\r\n- [ ] one\r\n- [x] two\r\n\r\nnote\r\n"
+    else if name == "no_final_newline"
+        "- [ ] one\n- [x] two"
+    else if name == "mixed"
+        "- [ ] one\r\n- [x] two\n- [ ] three\r\nnote"
+    else if name == "latin1"
+        "- [ ] caf" + str.from_byte(0xE9) + "\n- [x] ok\n" + str.from_byte(0xFF) + " note\n"
+    else if name == "unicode"
+        "- [ ] ångström ø æ 世界\n- [x] ✓ done 🎉\n"
+    else if name == "tabs"
+        "\t- [ ] tabbed\n- [ ] a\tb\n"
+    else if name == "blank_lines"
+        "\n\n- [ ] x\n\n\n"
+    else if name == "not_tasks"
+        "- [] no space\n- [ ]no space after\n-[ ] no space before\n- [ x] odd\n- [-] dash\n1. [ ] ordered\n- [ ]\n"
+    else
+        big_text(5000)
+
+// big_text is a list of `n` lines: headings, blank lines, notes, and open
+// and done tasks, some of them nested.
+fn big_text(n: Int) -> Str
+    var parts: [Str] = []
+    for i in 0..n
+        if i % 50 == 0
+            list.push(parts, "## Section " + str.from_int(i / 50))
+        else if i % 50 == 1
+            list.push(parts, "")
+        else if i % 7 == 0
+            list.push(parts, "A note on line " + str.from_int(i))
+        else if i % 3 == 0
+            list.push(parts, "- [x] done task " + str.from_int(i) + " with some words in it")
+        else if i % 5 == 0
+            list.push(parts, "  - [ ] nested task " + str.from_int(i))
+        else
+            list.push(parts, "- [ ] open task " + str.from_int(i) + " with some words in it")
+    str.join(parts, "\n") + "\n"
+
+// app_of is an app over this text, in a window of ten lines.  The path it
+// was read from is a directory that is not there.
+fn app_of(text: Str) -> TodoApp
+    todoapp.app_from_text("/nonexistent-directory/todo.md", text, true, todoconf.conf_empty(), 10)
+
+// type_keys types keys written as Vim's documentation writes them.
+fn type_keys(var a: TodoApp, keys: Str) [fs]
+    for k in vimkey.keys_of(keys)
+        todoapp.app_key(var a, k)
+
+// temp_with is a new file holding this text.
+fn temp_with(text: Str) -> Str [fs]
+    let path = fs.temp_file()
+    let ok = fs.write(path, text)
+    path
+
+fn row(line: Str) -> TodoRow
+    todorow.row_of_bytes(line, "\n")
+
+fn chars_of(cps: [Int]) -> Str
+    var out = ""
+    for c in cps
+        out = out + str.from_char(c)
+    out
+
+@test
+fn test_a_task_is_a_bullet_a_box_and_a_space() [io]
+    test.case("the three bullets")
+    test.assert_eq(row("- [ ] a").kind, ROW_OPEN)
+    test.assert_eq(row("* [ ] a").kind, ROW_OPEN)
+    test.assert_eq(row("+ [x] a").kind, ROW_DONE)
+    test.case("a capital X is done")
+    test.assert_eq(row("- [X] a").kind, ROW_DONE)
+    test.case("blanks may come first")
+    test.assert_eq(row("    - [ ] a").plen, 10)
+    test.assert_eq(row("\t- [ ] a").plen, 7)
+    test.case("the text may be empty")
+    test.assert_eq(row("- [ ] ").kind, ROW_OPEN)
+    test.assert_eq(row("- [ ] ").plen, 6)
+
+@test
+fn test_lines_that_are_not_tasks_are_notes() [io]
+    for line in ["",
+    "text",
+    "- [] a",
+    "- [ ]a",
+    "-[ ] a",
+    "- [ x] a",
+    "- [-] a",
+    "1. [ ] a",
+    "- [ ]",
+    "- [ ",
+    "# - [ ] a",
+    "x - [ ] a"]
+        test.case(line)
+        test.assert_eq(row(line).kind, ROW_NOTE)
+        test.assert_eq(row(line).plen, 0)
+
+@test
+fn test_the_text_of_a_row_follows_the_prefix() [io]
+    let r = row("  - [x] café time")
+    test.assert_eq(todorow.row_text_len(r), 9)
+    test.assert_eq(chars_of(todorow.row_text(r)), "café time")
+    test.assert_eq(chars_of(todorow.row_prefix(r)), "  - [x] ")
+    let note = row("hello")
+    test.assert_eq(todorow.row_text_len(note), 5)
+    test.assert(todorow.row_is_task(r))
+    test.assert(todorow.row_is_task(note) == false)
+
+@test
+fn test_toggling_changes_one_byte() [io]
+    let open = row("  * [ ] two spaces")
+    let done = todorow.row_toggled(open)
+    test.assert_eq(todorow.row_bytes(done), "  * [x] two spaces")
+    test.assert_eq(done.kind, ROW_DONE)
+    test.assert(done.edited == false)
+    test.assert_eq(todorow.row_bytes(todorow.row_toggled(done)), "  * [ ] two spaces")
+    test.case("a capital X goes back to a space")
+    test.assert_eq(todorow.row_bytes(todorow.row_toggled(row("- [X] a"))), "- [ ] a")
+    test.case("a note is not a task")
+    let note = row("text")
+    test.assert_eq(todorow.row_bytes(todorow.row_toggled(note)), "text")
+
+@test
+fn test_toggling_keeps_bytes_that_are_not_utf8() [io]
+    let bad = str.from_byte(0xE9)
+    let r = row("- [ ] caf" + bad)
+    test.assert_eq(todorow.row_bytes(todorow.row_toggled(r)), "- [x] caf" + bad)
+    test.case("an edited row is written from its codepoints")
+    let edited = todorow.row_with_text(r, [0x61])
+    test.assert_eq(todorow.row_bytes(todorow.row_toggled(edited)), "- [x] a")
+
+@test
+fn test_a_row_is_marked_done_or_open() [io]
+    let r = row("- [ ] a")
+    test.assert_eq(todorow.row_marked(r, true).kind, ROW_DONE)
+    test.assert_eq(todorow.row_marked(r, false).kind, ROW_OPEN)
+    test.assert_eq(todorow.row_marked(todorow.row_marked(r, true), true).kind, ROW_DONE)
+
+@test
+fn test_a_new_task_has_the_blanks_and_bullet_of_its_neighbour() [io]
+    test.assert_eq(chars_of(todorow.open_prefix(row("  * [x] a"))), "  * [ ] ")
+    test.assert_eq(chars_of(todorow.open_prefix(row("note"))), "")
+    test.assert_eq(todorow.row_bytes(todorow.new_task("buy tea", "\n")), "- [ ] buy tea")
+    test.assert_eq(todorow.new_task("x", "\r\n").eol, "\r\n")
+
+@test
+fn test_the_indent_of_a_row() [io]
+    test.assert_eq(todorow.indent_of(row("- [ ] a")), 0)
+    test.assert_eq(todorow.indent_of(row("  - [ ] a")), 2)
+    test.assert_eq(todorow.indent_of(row("\t- [ ] a")), 4)
+    test.assert_eq(todorow.indent_of(row("")), 0)
+
+@test
+fn test_every_fixture_is_the_same_bytes_after_a_read_and_a_write() [io]
+    for name in fixture_names()
+        test.case(name)
+        let text = fixture_text(name)
+        let b = todobuf.buf_open(text, 10)
+        test.assert(todobuf.buf_text(b) == text)
+
+@test
+fn test_every_fixture_is_the_same_file_after_open_and_write() [io, fs]
+    for name in fixture_names()
+        test.case(name)
+        let text = fixture_text(name)
+        let path = temp_with(text)
+        var a = todoapp.app_open(path, todoconf.conf_empty(), 10)
+        test.assert(todobuf.buf_is_changed(a.buf) == false)
+        type_keys(var a, ":w<CR>")
+        test.assert(fs.read(path) == Some(text))
+        let gone = fs.delete(path)
+
+@test
+fn test_the_endings_of_a_file_are_kept() [io]
+    let crlf = todobuf.buf_open(fixture_text("crlf"), 10)
+    test.assert_eq(crlf.eol, "\r\n")
+    test.assert_eq(todorow.row_bytes(crlf.rows[1]), "- [ ] one")
+    test.assert_eq(crlf.rows[1].eol, "\r\n")
+    test.assert(crlf.final_nl)
+    let bare = todobuf.buf_open(fixture_text("no_final_newline"), 10)
+    test.assert(bare.final_nl == false)
+    test.assert_eq(bare.rows[1].eol, "")
+    let mixed = todobuf.buf_open(fixture_text("mixed"), 10)
+    test.assert_eq(mixed.rows[0].eol, "\r\n")
+    test.assert_eq(mixed.rows[1].eol, "\n")
+    test.assert_eq(mixed.rows[3].eol, "")
+    let none = todobuf.buf_open("one line", 10)
+    test.assert_eq(none.eol, "\n")
+
+@test
+fn test_an_empty_file_is_one_empty_line() [io]
+    let b = todobuf.buf_open("", 10)
+    test.assert_eq(list.len(b.rows), 1)
+    test.assert_eq(todobuf.buf_text(b), "")
+    test.assert(b.bare)
+    let nl = todobuf.buf_open("\n", 10)
+    test.assert_eq(list.len(nl.rows), 1)
+    test.assert_eq(todobuf.buf_text(nl), "\n")
+
+@test
+fn test_a_line_added_to_a_file_with_no_final_newline_is_ended_by_the_file() [io, fs]
+    var a = app_of("- [ ] one")
+    type_keys(var a, ":new two<CR>")
+    test.assert_eq(todobuf.buf_text(a.buf), "- [ ] one\n- [ ] two")
+    var c = app_of("- [ ] one\r\n")
+    type_keys(var c, ":new two<CR>")
+    test.assert_eq(todobuf.buf_text(c.buf), "- [ ] one\r\n- [ ] two\r\n")
+
+@test
+fn test_a_task_added_to_an_empty_file_ends_the_line() [io, fs]
+    var a = app_of("")
+    type_keys(var a, ":new first<CR>")
+    test.assert_eq(todobuf.buf_text(a.buf), "- [ ] first\n")
+    test.assert_eq(todoapp.app_lines(a), ["- [ ] first"])

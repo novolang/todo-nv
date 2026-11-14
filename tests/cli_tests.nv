@@ -1,0 +1,220 @@
+// cli_tests.nv — the arguments, the order in which a todo file is looked
+// for, and the configuration file.
+
+use std.fs
+use std.list
+use std.str
+use std.test
+use vimkey
+use todoapp
+use todocli
+use todoconf
+
+fn type_keys(var a: TodoApp, keys: Str) [fs]
+    for k in vimkey.keys_of(keys)
+        todoapp.app_key(var a, k)
+
+fn parse(args: [Str]) -> TodoArgs
+    todocli.cli_parse(args, "", "", "/home/user")
+
+// folder_with is a new folder holding files of these names.
+fn folder_with(names: [Str]) -> Str [fs]
+    let dir = fs.temp_dir()
+    for name in names
+        let ok = fs.write(dir + "/" + name, "- [ ] in " + name + "\n")
+    dir
+
+@test
+fn test_with_nothing_given_the_file_is_the_default() [io]
+    let a = parse([])
+    test.assert_eq(a.path, "/home/user/todo.md")
+    test.assert_eq(a.why, "default")
+    test.assert_eq(a.config, "/home/user/.config/todo/config.toml")
+    test.assert(a.help == false and a.version == false)
+    test.assert_eq(a.error, "")
+
+@test
+fn test_the_file_is_chosen_by_argument_then_folder_then_environment_then_default() [io]
+    let by_arg = todocli.cli_parse(["x.md"], "todo.txt", "/env.md", "/home/user")
+    test.assert_eq(by_arg.path, "x.md")
+    test.assert_eq(by_arg.why, "argument")
+    let by_folder = todocli.cli_parse([], "todo.txt", "/env.md", "/home/user")
+    test.assert_eq(by_folder.path, "todo.txt")
+    test.assert_eq(by_folder.why, "current folder")
+    let by_env = todocli.cli_parse([], "", "/env.md", "/home/user")
+    test.assert_eq(by_env.path, "/env.md")
+    test.assert_eq(by_env.why, "\$TODO_FILE")
+    let by_default = todocli.cli_parse([], "", "", "/home/user")
+    test.assert_eq(by_default.path, "/home/user/todo.md")
+    test.assert_eq(by_default.why, "default")
+
+@test
+fn test_the_options() [io]
+    test.assert(parse(["-h"]).help)
+    test.assert(parse(["--help"]).help)
+    test.assert(parse(["-V"]).version)
+    test.assert(parse(["--version"]).version)
+    test.assert_eq(parse(["-c", "c.toml"]).config, "c.toml")
+    test.assert_eq(parse(["--config", "c.toml", "f.md"]).config, "c.toml")
+    test.assert_eq(parse(["--config=d.toml"]).config, "d.toml")
+    test.assert_eq(parse(["f.md", "-c", "c.toml"]).path, "f.md")
+
+@test
+fn test_after_two_dashes_everything_is_a_file_name() [io]
+    let a = parse(["--", "-x"])
+    test.assert_eq(a.path, "-x")
+    test.assert_eq(a.error, "")
+    test.assert_eq(parse(["--", "--help"]).help, false)
+    test.assert_eq(parse(["-"]).path, "-")
+
+@test
+fn test_arguments_that_are_not_understood_are_named() [io]
+    test.assert_eq(parse(["-x"]).error, "unknown option -x")
+    test.assert_eq(parse(["--bogus"]).error, "unknown option --bogus")
+    test.assert_eq(parse(["-c"]).error, "the option -c needs a file name")
+    test.assert_eq(parse(["--config"]).error, "the option --config needs a file name")
+    test.assert_eq(parse(["a.md", "b.md"]).error, "more than one file name")
+    test.case("the first error stops the reading")
+    test.assert_eq(parse(["-x", "-y"]).error, "unknown option -x")
+
+@test
+fn test_the_usage_names_the_order_of_the_lookup() [io]
+    let u = todocli.cli_usage("/home/user")
+    test.assert(str.contains(u, "usage: todo [options] [file]"))
+    test.assert(str.contains(u, "todo.md,\nTODO.md, todo.txt and TODO.txt in the current folder"))
+    test.assert(str.contains(u, "\$TODO_FILE, else /home/user/todo.md"))
+    test.assert(str.contains(u, "/home/user/.config/todo/config.toml"))
+    test.assert_eq(todocli.lookup_names(), ["todo.md", "TODO.md", "todo.txt", "TODO.txt"])
+
+@test
+fn test_the_version_is_the_manifests() [io, fs]
+    let manifest = fs.read("novo.toml") ?? ""
+    test.assert(str.contains(manifest, "version     = \"" + todocli.VERSION + "\""))
+
+@test
+fn test_a_folder_with_no_todo_file_gives_none() [io, fs]
+    let dir = folder_with(["notes.md", "todo.markdown"])
+    test.assert_eq(todocli.cli_find(dir), "")
+
+@test
+fn test_the_lookup_takes_the_first_name_that_is_there() [io, fs]
+    let cases = [
+        ["TODO.txt"],
+        ["todo.txt", "TODO.txt"],
+        ["TODO.md", "todo.txt"],
+        ["todo.md", "todo.txt"],
+        ["TODO.txt", "todo.md"],
+        ["todo.md", "TODO.md", "todo.txt", "TODO.txt"],
+        ["TODO.md", "TODO.txt"]]
+    let want = ["TODO.txt", "todo.txt", "TODO.md", "todo.md", "todo.md", "todo.md", "TODO.md"]
+    for i in 0..list.len(cases)
+        test.case(str.join(cases[i], " + "))
+        let dir = folder_with(cases[i])
+        test.assert_eq(todocli.cli_find(dir), dir + "/" + want[i])
+
+@test
+fn test_a_folder_named_like_a_todo_file_is_not_one() [io, fs]
+    let dir = folder_with(["todo.txt"])
+    let made = fs.mkdir(dir + "/todo.md")
+    test.assert(made)
+    test.assert_eq(todocli.cli_find(dir), dir + "/todo.txt")
+
+@test
+fn test_the_empty_folder_is_the_current_one() [io, fs]
+    let found = todocli.cli_find("")
+    test.assert(found == "" or str.contains(found, "/") == false)
+
+@test
+fn test_a_markdown_file_in_the_folder_beats_a_text_file_when_the_program_starts() [io, fs]
+    let dir = folder_with(["todo.md", "todo.txt"])
+    let args = todocli.cli_parse([], todocli.cli_find(dir), "/env.md", "/home/user")
+    test.assert_eq(args.path, dir + "/todo.md")
+    test.assert_eq(args.why, "current folder")
+    let a = todocli.cli_app(args, 10)
+    test.assert_eq(a.path, dir + "/todo.md")
+    test.assert_eq(a.why, "current folder")
+    test.assert_eq(todoapp.app_lines(a), ["- [ ] in todo.md"])
+
+@test
+fn test_a_text_file_has_the_line_rules_of_a_markdown_file() [io, fs]
+    let dir = fs.temp_dir()
+    let file = dir + "/todo.txt"
+    let original = "Shopping\r\n- [ ] milk\r\n- [x] eggs\r\n\r\nnotes here"
+    let ok = fs.write(file, original)
+    let args = todocli.cli_parse([], todocli.cli_find(dir), "", "/home/user")
+    test.assert_eq(args.path, file)
+    var a = todocli.cli_app(args, 10)
+    test.assert(str.contains(a.msg, "No task line") == false)
+    type_keys(var a, "j<Space>:w<CR>")
+    test.assert(fs.read(file) == Some("Shopping\r\n- [x] milk\r\n- [x] eggs\r\n\r\nnotes here"))
+
+@test
+fn test_a_text_file_with_no_task_line_opens_and_says_so() [io, fs]
+    let dir = fs.temp_dir()
+    let file = dir + "/todo.txt"
+    let ok = fs.write(file, "just some words\nand more\n")
+    let args = todocli.cli_parse([], todocli.cli_find(dir), "", "/home/user")
+    var a = todocli.cli_app(args, 10)
+    test.assert(str.contains(a.msg, "No task line yet: o adds the first."))
+    test.assert_eq(todoapp.app_lines(a), ["just some words", "and more"])
+    type_keys(var a, "Gofirst task<Esc>:w<CR>")
+    test.assert(fs.read(file) == Some("just some words\nand more\n- [ ] first task\n"))
+    test.case("a file whose name has capitals is a text file too")
+    let upper = dir + "/NOTES.TXT"
+    let again = fs.write(upper, "")
+    let b = todoapp.app_open(upper, todoconf.conf_empty(), 10)
+    test.assert(str.contains(b.msg, "No task line yet"))
+    test.case("a markdown file with no task line says nothing of it")
+    let md = dir + "/todo.md"
+    let more = fs.write(md, "# nothing yet\n")
+    let c = todoapp.app_open(md, todoconf.conf_empty(), 10)
+    test.assert(str.contains(c.msg, "No task line") == false)
+
+@test
+fn test_the_configuration_maps_alt_chords_to_text() [io]
+    let c = todoconf.conf_parse("# letters\n[keys]\nalt-a = \"å\"\nalt-A = \"Å\"\nalt-o = \"ø\"\nalt-O = \"Ø\"\nalt-e = \"æ\"\nalt-E = \"Æ\"\nalt-1 = \"¹\"\nalt-_ = \"–\"\nalt-- = \"—\"\n")
+    test.assert(c.valid)
+    test.assert_eq(todoconf.conf_chord(c, 'a'), "å")
+    test.assert_eq(todoconf.conf_chord(c, 'A'), "Å")
+    test.assert_eq(todoconf.conf_chord(c, 'o'), "ø")
+    test.assert_eq(todoconf.conf_chord(c, 'O'), "Ø")
+    test.assert_eq(todoconf.conf_chord(c, 'e'), "æ")
+    test.assert_eq(todoconf.conf_chord(c, 'E'), "Æ")
+    test.assert_eq(todoconf.conf_chord(c, '1'), "¹")
+    test.assert_eq(todoconf.conf_chord(c, '_'), "–")
+    test.assert_eq(todoconf.conf_chord(c, '-'), "—")
+    test.assert_eq(todoconf.conf_chord(c, 'z'), "")
+
+@test
+fn test_a_configuration_without_chords_or_not_toml() [io]
+    test.assert_eq(list.len(todoconf.conf_parse("").chords), 0)
+    test.assert(todoconf.conf_parse("").valid)
+    test.assert(todoconf.conf_parse("[other]\nx = 1\n").valid)
+    test.assert_eq(list.len(todoconf.conf_parse("[other]\nx = 1\n").chords), 0)
+    test.assert(todoconf.conf_parse("[keys\n").valid == false)
+    test.assert(todoconf.conf_parse("[keys]\nalt-a = 3\n").valid)
+    test.assert_eq(todoconf.conf_chord(todoconf.conf_parse("[keys]\nalt-a = 3\n"), 'a'), "")
+    test.assert_eq(list.len(todoconf.conf_empty().chords), 0)
+
+@test
+fn test_the_configuration_is_read_from_a_file() [io, fs]
+    let dir = fs.temp_dir()
+    let file = dir + "/config.toml"
+    let ok = fs.write(file, "[keys]\nalt-a = \"å\"\n")
+    test.assert_eq(todoconf.conf_chord(todoconf.conf_load(file), 'a'), "å")
+    test.assert_eq(list.len(todoconf.conf_load(dir + "/missing.toml").chords), 0)
+    test.assert_eq(todoconf.conf_path("/home/user"), "/home/user/.config/todo/config.toml")
+    test.case("the program reads the file --config names")
+    let todo = dir + "/todo.md"
+    let made = fs.write(todo, "- [ ] \n")
+    let args = todocli.cli_parse(["--config", file, todo], "", "", "/home/user")
+    var a = todocli.cli_app(args, 10)
+    type_keys(var a, "A")
+    todoapp.app_key(var a, KeyStroke { press: keymodel_char('a'),
+        mods: KeyMods { shift: false, alt: true, ctrl: false, meta: false },
+        motion: 1 })
+    type_keys(var a, "<Esc>")
+    test.assert_eq(todoapp.app_lines(a), ["- [ ] å"])
+
+fn keymodel_char(c: Int) -> KeyPress
+    KeyPress { kind: 1, codepoint: c, name: 0, pad: 0, number: 0 }

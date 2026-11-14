@@ -1,0 +1,941 @@
+// session_tests.nv — typed sessions: keys go to the app, and the lines, the
+// cursor, the mode and the written file are read back.
+
+use std.fs
+use std.list
+use std.str
+use std.test
+use keymodel
+use vimkey
+use vimmodal
+use todorow
+use todobuf
+use todoapp
+use todoconf
+
+fn app_of(text: Str) -> TodoApp
+    todoapp.app_from_text("/nonexistent-directory/todo.md", text, true, todoconf.conf_empty(), 10)
+
+fn app_with(text: Str, config: Str) -> TodoApp
+    todoapp.app_from_text("/nonexistent-directory/todo.md", text, true, todoconf.conf_parse(config), 10)
+
+fn type_keys(var a: TodoApp, keys: Str) [fs]
+    for k in vimkey.keys_of(keys)
+        todoapp.app_key(var a, k)
+
+fn alt_key(var a: TodoApp, ch: Int) [fs]
+    let mods = KeyMods { shift: false, alt: true, ctrl: false, meta: false }
+    todoapp.app_key(var a, KeyStroke { press: keymodel.key_char(ch), mods: mods, motion: keymodel.KEY_DOWN_EVENT })
+
+fn temp_with(text: Str) -> Str [fs]
+    let file = fs.temp_file()
+    let ok = fs.write(file, text)
+    file
+
+fn lines(a: TodoApp) -> [Str]
+    todoapp.app_lines(a)
+
+fn at(a: TodoApp) -> Str
+    str.from_int(a.modal.line) + "," + str.from_int(a.modal.col)
+
+fn three() -> Str
+    "- [ ] alpha\n- [x] beta\n- [ ] gamma\n"
+
+@test
+fn test_space_turns_a_task_over() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "<Space>")
+    test.assert_eq(lines(a), ["- [x] alpha", "- [x] beta", "- [ ] gamma"])
+    type_keys(var a, "<Space>")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [x] beta", "- [ ] gamma"])
+    test.case("the cursor stays")
+    type_keys(var a, "j<Space>")
+    test.assert_eq(at(a), "1,0")
+    test.assert_eq(lines(a)[1], "- [ ] beta")
+    test.assert(a.rang == false)
+
+@test
+fn test_space_on_a_note_rings() [io, fs]
+    var a = app_of("# heading\n- [ ] task\n")
+    type_keys(var a, "<Space>")
+    test.assert_eq(lines(a), ["# heading", "- [ ] task"])
+    test.assert(a.rang)
+
+@test
+fn test_a_count_turns_that_many_tasks_over() [io, fs]
+    var a = app_of("- [ ] a\n- [ ] b\n- [ ] c\n- [ ] d\n")
+    type_keys(var a, "3<Space>")
+    test.assert_eq(lines(a), ["- [x] a", "- [x] b", "- [x] c", "- [ ] d"])
+    test.case("a count past the end stops at the last line")
+    type_keys(var a, "gg9<Space>")
+    test.assert_eq(lines(a), ["- [ ] a", "- [ ] b", "- [ ] c", "- [x] d"])
+    test.case("the count is spent")
+    type_keys(var a, "gg<Space>")
+    test.assert_eq(lines(a)[0], "- [x] a")
+
+@test
+fn test_space_after_an_operator_is_the_models() [io, fs]
+    var a = app_of("- [ ] abc\n")
+    type_keys(var a, "d<Space>")
+    test.assert_eq(lines(a), ["- [ ] bc"])
+
+@test
+fn test_space_with_a_modifier_is_not_a_toggle() [io, fs]
+    var a = app_of("- [ ] abc\n")
+    let mods = KeyMods { shift: false, alt: false, ctrl: true, meta: false }
+    todoapp.app_key(var a,
+        KeyStroke { press: keymodel.key_char(' '), mods: mods, motion: keymodel.KEY_DOWN_EVENT })
+    test.assert_eq(lines(a), ["- [ ] abc"])
+
+@test
+fn test_the_cursor_cannot_enter_the_prefix() [io, fs]
+    var a = app_of("  - [ ] hello world\n")
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, "$")
+    test.assert_eq(at(a), "0,10")
+    type_keys(var a, "0")
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, "w")
+    test.assert_eq(at(a), "0,6")
+    type_keys(var a, "^")
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, "hhh")
+    test.assert_eq(at(a), "0,0")
+
+@test
+fn test_hjkl_move() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "jl")
+    test.assert_eq(at(a), "1,1")
+    type_keys(var a, "jk")
+    test.assert_eq(at(a), "1,1")
+    type_keys(var a, "G")
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "gg")
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, "2j$")
+    test.assert_eq(at(a), "2,4")
+    type_keys(var a, "bh")
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "fm;")
+    test.assert_eq(at(a), "2,3")
+    type_keys(var a, ",")
+    test.assert_eq(at(a), "2,2")
+    type_keys(var a, "tm")
+    test.assert_eq(at(a), "2,2")
+    type_keys(var a, "e")
+    test.assert_eq(at(a), "2,4")
+
+@test
+fn test_dd_then_p_puts_the_task_back_with_its_box() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "jdd")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] gamma"])
+    test.assert_eq(at(a), "1,0")
+    type_keys(var a, "p")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] gamma", "- [x] beta"])
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "ggP")
+    test.assert_eq(lines(a), ["- [x] beta", "- [ ] alpha", "- [ ] gamma", "- [x] beta"])
+
+@test
+fn test_yy_and_a_count_put_copies() [io, fs]
+    var a = app_of("  * [x] one\n- [ ] two\n")
+    type_keys(var a, "yy2p")
+    test.assert_eq(lines(a), ["  * [x] one", "  * [x] one", "  * [x] one", "- [ ] two"])
+    test.case("a yank of two lines")
+    var b = app_of("- [ ] a\n- [x] b\n- [ ] c\n")
+    type_keys(var b, "2yyGp")
+    test.assert_eq(lines(b), ["- [ ] a", "- [x] b", "- [ ] c", "- [ ] a", "- [x] b"])
+
+@test
+fn test_dd_of_every_line_leaves_one_empty_line() [io, fs]
+    var a = app_of("- [ ] only\n")
+    type_keys(var a, "dd")
+    test.assert_eq(lines(a), [""])
+    test.assert_eq(todobuf.buf_text(a.buf), "\n")
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), ["- [ ] only"])
+
+@test
+fn test_a_note_deleted_and_put_is_a_note() [io, fs]
+    var a = app_of("# head\n- [ ] x\n")
+    type_keys(var a, "ddp")
+    test.assert_eq(lines(a), ["- [ ] x", "# head"])
+
+@test
+fn test_a_put_of_text_that_is_not_a_capture_makes_notes() [io, fs]
+    var a = app_of("- [ ] abc\n")
+    type_keys(var a, "\"ayw")
+    test.assert_eq(lines(a), ["- [ ] abc"])
+    type_keys(var a, "\"ap")
+    test.assert_eq(lines(a), ["- [ ] aabcbc"])
+
+@test
+fn test_o_opens_a_task_with_the_same_blanks_and_bullet() [io, fs]
+    var a = app_of("  * [x] one\n- [ ] two\n")
+    type_keys(var a, "onext<Esc>")
+    test.assert_eq(lines(a), ["  * [x] one", "  * [ ] next", "- [ ] two"])
+    test.assert_eq(at(a), "1,3")
+    test.assert_eq(a.modal.mode, MODE_NORMAL)
+
+@test
+fn test_capital_o_opens_a_task_above() [io, fs]
+    var a = app_of("- [x] one\n- [ ] two\n")
+    type_keys(var a, "Ofirst<Esc>")
+    test.assert_eq(lines(a), ["- [ ] first", "- [x] one", "- [ ] two"])
+    test.assert_eq(at(a), "0,4")
+
+@test
+fn test_o_on_a_note_opens_an_empty_line_unless_the_file_has_no_task() [io, fs]
+    var a = app_of("# head\n- [ ] x\n")
+    type_keys(var a, "oabc<Esc>")
+    test.assert_eq(lines(a), ["# head", "abc", "- [ ] x"])
+    test.case("O on a note")
+    type_keys(var a, "Oabove<Esc>")
+    test.assert_eq(lines(a), ["# head", "above", "abc", "- [ ] x"])
+    test.case("a file with no task gets its first task from o")
+    var b = app_of("# head\n")
+    type_keys(var b, "oabc<Esc>")
+    test.assert_eq(lines(b), ["# head", "- [ ] abc"])
+    type_keys(var b, "ggOfirst<Esc>")
+    test.assert_eq(lines(b), ["first", "# head", "- [ ] abc"])
+    test.case("and so does an empty file")
+    var c = app_of("")
+    type_keys(var c, "otext<Esc>")
+    test.assert_eq(lines(c), ["", "- [ ] text"])
+
+@test
+fn test_insert_and_append_edit_the_text() [io, fs]
+    var a = app_of("- [ ] cd\n")
+    type_keys(var a, "iab<Esc>")
+    test.assert_eq(lines(a), ["- [ ] abcd"])
+    type_keys(var a, "A!<Esc>")
+    test.assert_eq(lines(a), ["- [ ] abcd!"])
+    type_keys(var a, "Ix<Esc>")
+    test.assert_eq(lines(a), ["- [ ] xabcd!"])
+    type_keys(var a, "aY<Esc>")
+    test.assert_eq(lines(a), ["- [ ] xYabcd!"])
+    test.case("Backspace stops at the start of the text")
+    type_keys(var a, "0i<BS><BS>")
+    test.assert_eq(lines(a), ["- [ ] xYabcd!"])
+    test.assert_eq(a.modal.mode, MODE_INSERT)
+    type_keys(var a, "<Esc>")
+
+@test
+fn test_cc_and_s_replace_the_text_and_keep_the_prefix() [io, fs]
+    var a = app_of("- [x] old text\n")
+    type_keys(var a, "ccnew<Esc>")
+    test.assert_eq(lines(a), ["- [x] new"])
+    type_keys(var a, "Sagain<Esc>")
+    test.assert_eq(lines(a), ["- [x] again"])
+    test.case("a line put back after cc is a task")
+    type_keys(var a, "ccx<Esc>p")
+    test.assert_eq(lines(a), ["- [x] x", "- [x] again"])
+
+@test
+fn test_enter_in_insert_mode_splits_a_task_into_two_tasks() [io, fs]
+    var a = app_of("- [x] abcdef\n")
+    type_keys(var a, "llla<CR>X<Esc>")
+    test.assert_eq(lines(a), ["- [x] abcd", "- [ ] Xef"])
+    test.case("at the start the task moves down with its box")
+    var b = app_of("- [x] abc\n")
+    type_keys(var b, "i<CR><Esc>")
+    test.assert_eq(lines(b), ["- [ ] ", "- [x] abc"])
+    test.case("a note splits into notes")
+    var c = app_of("abcdef\n- [ ] t\n")
+    type_keys(var c, "lllli<CR><Esc>")
+    test.assert_eq(lines(c), ["abcd", "ef", "- [ ] t"])
+
+@test
+fn test_write_writes_the_lines_and_nothing_else_changes() [io, fs]
+    let original = "# Home\n\n- [ ] one\n  - [x] two\nnote\n"
+    let file = temp_with(original)
+    var a = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    type_keys(var a, "jj<Space>")
+    test.assert(todobuf.buf_is_changed(a.buf))
+    type_keys(var a, ":w<CR>")
+    test.assert(todobuf.buf_is_changed(a.buf) == false)
+    test.assert(fs.read(file) == Some("# Home\n\n- [x] one\n  - [x] two\nnote\n"))
+    test.assert(str.contains(a.msg, "written"))
+    let gone = fs.delete(file)
+
+@test
+fn test_write_to_another_name_and_a_name_that_cannot_be_written() [io, fs]
+    var a = app_of(three())
+    let other = fs.temp_file()
+    type_keys(var a, "<Space>:w " + other + "<CR>")
+    test.assert(fs.read(other) == Some("- [x] alpha\n- [x] beta\n- [ ] gamma\n"))
+    test.assert(todobuf.buf_is_changed(a.buf))
+    type_keys(var a, ":w<CR>")
+    test.assert(str.contains(a.msg, "Can't write"))
+    test.assert(todobuf.buf_is_changed(a.buf))
+    let gone = fs.delete(other)
+
+@test
+fn test_quit_refuses_a_changed_file_unless_told() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, ":q<CR>")
+    test.assert(a.quit)
+    var b = app_of(three())
+    type_keys(var b, "<Space>:q<CR>")
+    test.assert(b.quit == false)
+    test.assert(str.contains(b.msg, "No write since"))
+    type_keys(var b, ":q!<CR>")
+    test.assert(b.quit)
+    var c = app_of(three())
+    type_keys(var c, ":quit<CR>")
+    test.assert(c.quit)
+
+@test
+fn test_wq_and_x_write_then_quit() [io, fs]
+    let file = temp_with(three())
+    var a = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    type_keys(var a, "<Space>:wq<CR>")
+    test.assert(a.quit)
+    test.assert(fs.read(file) == Some("- [x] alpha\n- [x] beta\n- [ ] gamma\n"))
+    var b = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    type_keys(var b, "<Space>:x<CR>")
+    test.assert(b.quit)
+    test.assert(fs.read(file) == Some("- [ ] alpha\n- [x] beta\n- [ ] gamma\n"))
+    test.case(":x on a file that is not changed does not write")
+    let stamp = fs.file_mtime(file) ?? 0
+    var c = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    type_keys(var c, ":x<CR>")
+    test.assert(c.quit)
+    test.assert(fs.read(file) == Some("- [ ] alpha\n- [x] beta\n- [ ] gamma\n"))
+    test.case("a write that fails does not quit")
+    var d = app_of(three())
+    type_keys(var d, "<Space>:wq<CR>")
+    test.assert(d.quit == false)
+    let gone = fs.delete(file)
+
+@test
+fn test_a_file_that_is_not_there_is_new_and_the_first_write_creates_it() [io, fs]
+    let file = fs.temp_file()
+    let gone = fs.delete(file)
+    var a = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    test.assert(a.fresh)
+    test.assert(str.contains(a.msg, "[New]"))
+    type_keys(var a, ":new first<CR>:w<CR>")
+    test.assert(a.fresh == false)
+    test.assert(fs.read(file) == Some("- [ ] first\n"))
+    let again = fs.delete(file)
+    test.case(":x on a new file creates it")
+    var b = todoapp.app_open(file, todoconf.conf_empty(), 10)
+    type_keys(var b, ":x<CR>")
+    test.assert(b.quit)
+    test.assert(fs.exists(file))
+    let last = fs.delete(file)
+
+@test
+fn test_u_takes_back_and_ctrl_r_puts_back() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "j<Space>jdd")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] beta"])
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] beta", "- [ ] gamma"])
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), three_lines())
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), three_lines())
+    type_keys(var a, "<C-r>")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] beta", "- [ ] gamma"])
+    type_keys(var a, "<C-r><C-r>")
+    test.assert_eq(lines(a), ["- [ ] alpha", "- [ ] beta"])
+
+fn three_lines() -> [Str]
+    ["- [ ] alpha", "- [x] beta", "- [ ] gamma"]
+
+@test
+fn test_undo_puts_the_cursor_where_the_change_was_made() [io, fs]
+    var a = app_of("- [ ] one two three\n- [ ] x\n")
+    type_keys(var a, "wwdwj")
+    type_keys(var a, "u")
+    test.assert_eq(at(a), "0,8")
+    test.assert_eq(lines(a)[0], "- [ ] one two three")
+    type_keys(var a, "G<Space>ggu")
+    test.assert_eq(at(a), "1,0")
+    test.assert_eq(lines(a)[1], "- [ ] x")
+
+@test
+fn test_an_insert_is_one_undo_step() [io, fs]
+    var a = app_of("- [ ] \n")
+    type_keys(var a, "ione two<Esc>")
+    test.assert_eq(lines(a), ["- [ ] one two"])
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), ["- [ ] "])
+
+@test
+fn test_undo_keeps_a_limited_number_of_steps() [io, fs]
+    var a = app_of("- [ ] a\n")
+    for i in 0..205
+        type_keys(var a, "<Space>")
+    test.assert_eq(list.len(a.buf.undo), 200)
+    for i in 0..205
+        type_keys(var a, "u")
+    test.assert_eq(list.len(a.buf.undo), 0)
+    test.assert_eq(lines(a), ["- [x] a"])
+
+@test
+fn test_slash_finds_text_and_n_repeats() [io, fs]
+    var a = app_of("- [ ] red fish\n- [ ] blue fish\nnote fish\n- [ ] red cat\n")
+    type_keys(var a, "/fish<CR>")
+    test.assert_eq(at(a), "0,4")
+    type_keys(var a, "n")
+    test.assert_eq(at(a), "1,5")
+    type_keys(var a, "n")
+    test.assert_eq(at(a), "2,5")
+    type_keys(var a, "N")
+    test.assert_eq(at(a), "1,5")
+    test.case("a backward search")
+    type_keys(var a, "?red<CR>")
+    test.assert_eq(at(a), "0,0")
+    test.case("it wraps around the end")
+    type_keys(var a, "/cat<CR>")
+    test.assert_eq(at(a), "3,4")
+    type_keys(var a, "/red<CR>")
+    test.assert_eq(at(a), "0,0")
+    test.case("the text of the prefix is not searched")
+    type_keys(var a, "/[<CR>")
+    test.assert(str.contains(a.msg, "not found"))
+    test.assert_eq(at(a), "0,0")
+
+@test
+fn test_a_search_counts_and_an_empty_search_repeats() [io, fs]
+    var a = app_of("a1\na2\na3\na4\n")
+    type_keys(var a, "2/a<CR>")
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "/<CR>")
+    test.assert_eq(at(a), "3,0")
+    test.case("an empty search with no pattern before it finds nothing")
+    var b = app_of("abc\n")
+    type_keys(var b, "/<CR>")
+    test.assert(str.contains(b.msg, "not found"))
+
+@test
+fn test_star_searches_for_the_word_under_the_cursor() [io, fs]
+    var a = app_of("- [ ] cat\n- [ ] concat\n- [ ] cat\n")
+    type_keys(var a, "*")
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "#")
+    test.assert_eq(at(a), "0,0")
+
+@test
+fn test_a_search_can_be_the_range_of_an_operator() [io, fs]
+    var a = app_of("- [ ] one two three\n")
+    type_keys(var a, "d/three<CR>")
+    test.assert_eq(lines(a), ["- [ ] three"])
+
+@test
+fn test_visual_space_turns_over_the_selected_tasks() [io, fs]
+    var a = app_of("- [ ] a\n- [x] b\n- [ ] c\n- [ ] d\n")
+    type_keys(var a, "Vjj<Space>")
+    test.assert_eq(lines(a), ["- [x] a", "- [ ] b", "- [x] c", "- [ ] d"])
+    test.assert_eq(a.modal.mode, MODE_NORMAL)
+    test.case("the selection can run upward and over characters")
+    type_keys(var a, "Gvk<Space>")
+    test.assert_eq(lines(a), ["- [x] a", "- [ ] b", "- [ ] c", "- [x] d"])
+    test.assert_eq(a.modal.mode, MODE_NORMAL)
+    test.case("a selection of notes rings")
+    var b = app_of("x\ny\n")
+    type_keys(var b, "Vj<Space>")
+    test.assert(b.rang)
+    test.assert_eq(b.modal.mode, MODE_NORMAL)
+
+@test
+fn test_visual_d_and_y_work_on_lines() [io, fs]
+    var a = app_of("- [ ] a\n- [x] b\n- [ ] c\n")
+    type_keys(var a, "Vjd")
+    test.assert_eq(lines(a), ["- [ ] c"])
+    type_keys(var a, "p")
+    test.assert_eq(lines(a), ["- [ ] c", "- [ ] a", "- [x] b"])
+    var b = app_of("- [ ] one two\n")
+    type_keys(var b, "vey\$p")
+    test.assert_eq(lines(b), ["- [ ] one twoone"])
+
+@test
+fn test_indent_and_dedent_move_a_task_by_two_spaces() [io, fs]
+    var a = app_of("- [ ] a\nnote\n- [ ] b\n")
+    type_keys(var a, ">>")
+    test.assert_eq(lines(a), ["  - [ ] a", "note", "- [ ] b"])
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, ">>")
+    test.assert_eq(lines(a)[0], "    - [ ] a")
+    type_keys(var a, "<<")
+    test.assert_eq(lines(a)[0], "  - [ ] a")
+    type_keys(var a, "2<<")
+    test.assert_eq(lines(a)[0], "- [ ] a")
+    test.case("a task that is not indented stays")
+    type_keys(var a, "<<")
+    test.assert_eq(lines(a)[0], "- [ ] a")
+    test.case("a note is not moved, and a count moves several lines")
+    type_keys(var a, "3>>")
+    test.assert_eq(lines(a), ["  - [ ] a", "note", "  - [ ] b"])
+    test.case("a tab is taken off whole")
+    var b = app_of("\t- [ ] t\n")
+    type_keys(var b, "<<")
+    test.assert_eq(lines(b), ["- [ ] t"])
+    test.case("an indent is repeated with a dot")
+    var c = app_of("- [ ] a\n- [ ] b\n")
+    type_keys(var c, ">>j.")
+    test.assert_eq(lines(c), ["  - [ ] a", "  - [ ] b"])
+
+@test
+fn test_dot_repeats_a_change() [io, fs]
+    var a = app_of("- [ ] one two three\n")
+    type_keys(var a, "dw.")
+    test.assert_eq(lines(a), ["- [ ] three"])
+    var b = app_of("- [ ] ab\n- [ ] cd\n")
+    type_keys(var b, "Ax<Esc>j.")
+    test.assert_eq(lines(b), ["- [ ] abx", "- [ ] cdx"])
+
+@test
+fn test_j_joins_lines_and_drops_the_prefix_of_the_second() [io, fs]
+    var a = app_of("- [ ] one\n- [x] two\nthree\n")
+    type_keys(var a, "J")
+    test.assert_eq(lines(a), ["- [ ] one two", "three"])
+    type_keys(var a, "J")
+    test.assert_eq(lines(a), ["- [ ] one two three"])
+    test.case("a count joins several")
+    var b = app_of("- [ ] a\n- [ ] b\n- [ ] c\n")
+    type_keys(var b, "3J")
+    test.assert_eq(lines(b), ["- [ ] a b c"])
+    test.case("gJ joins without a space")
+    var c = app_of("- [ ] a\n- [ ] b\n")
+    type_keys(var c, "gJ")
+    test.assert_eq(lines(c), ["- [ ] ab"])
+    test.case("a close bracket and a trailing blank")
+    var d = app_of("- [ ] f(\n)\n")
+    type_keys(var d, "J")
+    test.assert_eq(lines(d), ["- [ ] f()"])
+    var e = app_of("- [ ] a \n   b\n")
+    type_keys(var e, "J")
+    test.assert_eq(lines(e), ["- [ ] a b"])
+    test.case("an empty line is joined without a space")
+    var f = app_of("- [ ] a\n\n")
+    type_keys(var f, "J")
+    test.assert_eq(lines(f), ["- [ ] a"])
+
+@test
+fn test_x_r_and_tilde_change_characters() [io, fs]
+    var a = app_of("- [ ] abc\n")
+    type_keys(var a, "x")
+    test.assert_eq(lines(a), ["- [ ] bc"])
+    type_keys(var a, "rZ")
+    test.assert_eq(lines(a), ["- [ ] Zc"])
+    type_keys(var a, "~")
+    test.assert_eq(lines(a), ["- [ ] zc"])
+    type_keys(var a, "gUU")
+    test.assert_eq(lines(a), ["- [ ] ZC"])
+    type_keys(var a, "guu")
+    test.assert_eq(lines(a), ["- [ ] zc"])
+    type_keys(var a, "g~~")
+    test.assert_eq(lines(a), ["- [ ] ZC"])
+
+@test
+fn test_case_changes_reach_latin_greek_and_cyrillic() [io, fs]
+    var a = app_of("- [ ] éαя ÿ×\n")
+    type_keys(var a, "gUU")
+    test.assert_eq(lines(a), ["- [ ] ÉΑЯ ÿ×"])
+    type_keys(var a, "guu")
+    test.assert_eq(lines(a), ["- [ ] éαя ÿ×"])
+    var b = app_of("- [ ] ς\n")
+    type_keys(var b, "gUU")
+    test.assert_eq(lines(b), ["- [ ] ς"])
+
+@test
+fn test_a_change_across_lines_keeps_the_first_prefix() [io, fs]
+    var a = app_of("- [ ] one\n- [x] two\n- [ ] three\n")
+    type_keys(var a, "lld2j")
+    test.assert_eq(lines(a), [""])
+    var b = app_of("- [ ] one\n- [x] two\n- [ ] three\n")
+    type_keys(var b, "wvjlld")
+    test.assert_eq(lines(b), ["- [ ] one", "- [x] ee"])
+
+@test
+fn test_an_alt_chord_inserts_its_text() [io, fs]
+    var a = app_with("- [ ] \n",
+        "[keys]\nalt-a = \"å\"\nalt-o = \"ø\"\nalt-e = \"æ\"\nalt-A = \"Å\"\nalt-O = \"Ø\"\nalt-E = \"Æ\"\nalt-x = \"ae\"\n")
+    type_keys(var a, "i")
+    alt_key(var a, 'a')
+    alt_key(var a, 'o')
+    alt_key(var a, 'e')
+    alt_key(var a, 'A')
+    alt_key(var a, 'O')
+    alt_key(var a, 'E')
+    alt_key(var a, 'x')
+    type_keys(var a, "<Esc>")
+    test.assert_eq(lines(a), ["- [ ] åøæÅØÆae"])
+    test.case("a chord with no entry is refused")
+    type_keys(var a, "i")
+    alt_key(var a, 'z')
+    test.assert(a.rang)
+    type_keys(var a, "<Esc>")
+    test.case("in Normal mode a chord inserts nothing")
+    alt_key(var a, 'a')
+    test.assert_eq(lines(a), ["- [ ] åøæÅØÆae"])
+    test.case("in Replace mode it types over")
+    type_keys(var a, "0R")
+    alt_key(var a, 'a')
+    type_keys(var a, "<Esc>")
+    test.assert_eq(lines(a), ["- [ ] åøæÅØÆae"])
+    var b = app_with("- [ ] xyz\n", "[keys]\nalt-a = \"å\"\n")
+    type_keys(var b, "0R")
+    alt_key(var b, 'a')
+    type_keys(var b, "<Esc>")
+    test.assert_eq(lines(b), ["- [ ] åyz"])
+
+@test
+fn test_an_alt_chord_types_into_the_command_line() [io, fs]
+    var a = app_with("- [ ] one\n", "[keys]\nalt-o = \"ø\"\n")
+    type_keys(var a, ":new ")
+    alt_key(var a, 'o')
+    type_keys(var a, "<CR>")
+    test.assert_eq(lines(a), ["- [ ] one", "- [ ] ø"])
+    type_keys(var a, "gg/")
+    alt_key(var a, 'o')
+    type_keys(var a, "<CR>")
+    test.assert_eq(at(a), "1,0")
+
+@test
+fn test_a_key_release_does_nothing() [io, fs]
+    var a = app_of(three())
+    todoapp.app_key(var a, KeyStroke { press: keymodel.key_char('x'),
+        mods: keymodel.no_mods(),
+        motion: keymodel.KEY_UP_EVENT })
+    test.assert_eq(lines(a), three_lines())
+
+@test
+fn test_the_command_line_is_edited_as_in_vim() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, ":abc")
+    test.assert_eq(a.cmd_kind, CMDLINE_EX)
+    test.assert_eq(list.len(a.cmd), 3)
+    type_keys(var a, "<BS>")
+    test.assert_eq(list.len(a.cmd), 2)
+    type_keys(var a, "<C-u>")
+    test.assert_eq(list.len(a.cmd), 0)
+    type_keys(var a, "one two   <C-w>")
+    test.assert_eq(list.len(a.cmd), 4)
+    type_keys(var a, "<C-w><C-w>")
+    test.assert_eq(list.len(a.cmd), 0)
+    test.case("Backspace on an empty line leaves it")
+    type_keys(var a, "<BS>")
+    test.assert_eq(a.cmd_kind, 0 - 1)
+    test.assert_eq(a.modal.mode, MODE_NORMAL)
+    test.case("Escape leaves it, and so does Ctrl-c")
+    type_keys(var a, ":abc<Esc>")
+    test.assert_eq(a.cmd_kind, 0 - 1)
+    type_keys(var a, ":abc<C-c>")
+    test.assert_eq(a.cmd_kind, 0 - 1)
+    test.case("a key with no meaning is dropped")
+    type_keys(var a, ":<Left><Tab>")
+    test.assert_eq(list.len(a.cmd), 0)
+    type_keys(var a, "<Esc>")
+    test.case("the line is shown")
+    type_keys(var a, "/ab")
+    test.assert_eq(a.cmd_kind, CMDLINE_SEARCH_FORWARD)
+    type_keys(var a, "<Esc>?")
+    test.assert_eq(a.cmd_kind, CMDLINE_SEARCH_BACKWARD)
+    type_keys(var a, "<Esc>")
+
+@test
+fn test_commands_with_a_range_or_colons_or_blanks_run() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "Vj:'<,'>done<CR>")
+    test.assert_eq(a.buf.filter, FILTER_DONE)
+    type_keys(var a, ":::  all  <CR>")
+    test.assert_eq(a.buf.filter, FILTER_ALL)
+    type_keys(var a, ":<CR>")
+    test.assert_eq(a.msg, "")
+
+@test
+fn test_an_unknown_command_is_named() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, ":frobnicate<CR>")
+    test.assert_eq(a.msg, "Not an editor command: frobnicate")
+
+@test
+fn test_a_number_goes_to_that_line() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, ":2<CR>")
+    test.assert_eq(at(a), "1,0")
+    type_keys(var a, ":99<CR>")
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, ":1<CR>")
+    test.assert_eq(at(a), "0,0")
+
+@test
+fn test_new_adds_a_task_at_the_end() [io, fs]
+    var a = app_of("# list\n- [x] done\n")
+    type_keys(var a, ":new   buy tea  <CR>")
+    test.assert_eq(lines(a), ["# list", "- [x] done", "- [ ] buy tea"])
+    test.assert_eq(at(a), "2,0")
+    type_keys(var a, "u")
+    test.assert_eq(lines(a), ["# list", "- [x] done"])
+    type_keys(var a, ":new<CR>")
+    test.assert_eq(a.msg, "Usage: new <text>")
+    test.case("a filter that would hide the task is dropped")
+    type_keys(var a, ":done<CR>:new x<CR>")
+    test.assert_eq(a.buf.filter, FILTER_ALL)
+    test.assert_eq(at(a), "2,0")
+
+@test
+fn test_filters_show_only_open_or_done_tasks() [io, fs]
+    var a = app_of("# h\n- [ ] a\n- [x] b\n- [ ] c\n- [x] d\n")
+    type_keys(var a, "jj:done<CR>")
+    test.assert_eq(a.buf.filter, FILTER_DONE)
+    test.assert_eq(list.len(a.buf.vis), 2)
+    test.assert_eq(at(a), "0,0")
+    test.case("the cursor stays on its row when it is still shown")
+    type_keys(var a, "j:all<CR>")
+    test.assert_eq(at(a), "4,0")
+    type_keys(var a, ":undone<CR>")
+    test.assert_eq(a.buf.filter, FILTER_OPEN)
+    test.assert_eq(at(a), "1,0")
+    type_keys(var a, "k")
+    test.assert_eq(at(a), "0,0")
+
+@test
+fn test_a_filter_with_no_such_task_says_so() [io, fs]
+    var a = app_of("- [ ] a\n")
+    type_keys(var a, ":done<CR>")
+    test.assert_eq(a.msg, "No done tasks")
+    test.assert_eq(a.buf.filter, FILTER_ALL)
+    var b = app_of("- [x] a\n")
+    type_keys(var b, ":undone<CR>")
+    test.assert_eq(a.buf.filter, FILTER_ALL)
+    test.assert_eq(b.msg, "No open tasks")
+
+@test
+fn test_edits_under_a_filter_reach_the_right_rows() [io, fs]
+    var a = app_of("# h\n- [ ] a\n- [x] b\n- [ ] c\n- [x] d\n")
+    type_keys(var a, ":done<CR>dd")
+    test.assert_eq(lines(a), ["# h", "- [ ] a", "- [ ] c", "- [x] d"])
+    type_keys(var a, "p")
+    test.assert_eq(lines(a), ["# h", "- [ ] a", "- [ ] c", "- [x] d", "- [x] b"])
+    type_keys(var a, "ggdd")
+    test.assert_eq(lines(a), ["# h", "- [ ] a", "- [ ] c", "- [x] b"])
+    test.case("a task opened under the filter stays on show while it is typed")
+    type_keys(var a, "onew<Esc>")
+    test.assert_eq(lines(a), ["# h", "- [ ] a", "- [ ] c", "- [x] b", "- [ ] new"])
+    test.assert_eq(list.len(a.buf.vis), 2)
+    test.case("and goes with the next filter")
+    type_keys(var a, ":done<CR>")
+    test.assert_eq(list.len(a.buf.vis), 1)
+    test.case("a line put under the filter stays on show too")
+    type_keys(var a, "yyP")
+    type_keys(var a, ":undone<CR>ddp")
+    test.assert_eq(list.len(a.buf.vis), 3)
+
+@test
+fn test_toggling_the_last_task_of_a_filter_leaves_the_filter() [io, fs]
+    var a = app_of("- [ ] a\n- [x] b\n")
+    type_keys(var a, ":done<CR><Space>")
+    test.assert_eq(a.buf.filter, FILTER_ALL)
+    test.assert_eq(lines(a), ["- [ ] a", "- [ ] b"])
+
+@test
+fn test_a_put_below_the_last_shown_row_follows_it() [io, fs]
+    var a = app_of("- [x] a\n- [ ] b\n- [x] c\n- [ ] d\n")
+    type_keys(var a, "yy:done<CR>Gp")
+    test.assert_eq(lines(a), ["- [x] a", "- [ ] b", "- [x] c", "- [x] a", "- [ ] d"])
+
+@test
+fn test_sort_puts_done_tasks_below_open_ones_in_each_run() [io, fs]
+    var a = app_of("# one\n- [x] a\n- [ ] b\n  - [x] b1\n- [x] c\n  - [ ] c1\n- [ ] d\n\n- [x] e\n- [ ] f\n")
+    type_keys(var a, ":sort<CR>")
+    test.assert_eq(lines(a), ["# one",
+        "- [ ] b",
+        "  - [x] b1",
+        "- [ ] d",
+        "- [x] a",
+        "- [x] c",
+        "  - [ ] c1",
+        "",
+        "- [ ] f",
+        "- [x] e"])
+    test.case("sorted rows are left alone")
+    type_keys(var a, ":sort<CR>")
+    test.assert(str.contains(a.msg, "already"))
+    test.case("it is one undo step")
+    type_keys(var a, "u")
+    test.assert_eq(lines(a)[1], "- [x] a")
+
+@test
+fn test_help_is_a_page_any_key_closes() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, ":help<CR>")
+    test.assert(a.help)
+    type_keys(var a, "j")
+    test.assert(a.help == false)
+    test.assert_eq(at(a), "0,0")
+    type_keys(var a, ":h<CR>")
+    test.assert(a.help)
+
+@test
+fn test_edit_reads_another_file() [io, fs]
+    let first = temp_with("- [ ] first\n")
+    let second = temp_with("- [x] second\n- [ ] more\n")
+    var a = todoapp.app_open(first, todoconf.conf_empty(), 10)
+    type_keys(var a, ":e " + second + "<CR>")
+    test.assert_eq(lines(a), ["- [x] second", "- [ ] more"])
+    test.assert_eq(a.path, second)
+    test.case("a changed file is not left without !")
+    type_keys(var a, "<Space>:e " + first + "<CR>")
+    test.assert(str.contains(a.msg, "No write since"))
+    test.assert_eq(a.path, second)
+    type_keys(var a, ":e! " + first + "<CR>")
+    test.assert_eq(lines(a), ["- [ ] first"])
+    test.case("with no name the file is read again")
+    type_keys(var a, "<Space>:e!<CR>")
+    test.assert_eq(lines(a), ["- [ ] first"])
+    test.case("a file that is not there is new")
+    let gone = fs.delete(first)
+    type_keys(var a, ":e<CR>")
+    test.assert(a.fresh)
+    test.assert_eq(lines(a), [""])
+    let again = fs.delete(second)
+
+@test
+fn test_a_long_file_scrolls_to_keep_the_cursor() [io, fs]
+    var parts: [Str] = []
+    for i in 0..30
+        list.push(parts, "- [ ] task " + str.from_int(i))
+    var a = app_of(str.join(parts, "\n") + "\n")
+    test.assert_eq(a.buf.top, 0)
+    type_keys(var a, "G")
+    test.assert_eq(a.modal.line, 29)
+    test.assert_eq(a.buf.top, 20)
+    type_keys(var a, "gg")
+    test.assert_eq(a.buf.top, 0)
+    type_keys(var a, "15j")
+    test.assert_eq(a.buf.top, 6)
+    type_keys(var a, "<C-d>")
+    test.assert_eq(a.modal.line, 20)
+    type_keys(var a, "<C-u>")
+    test.assert_eq(a.modal.line, 15)
+    type_keys(var a, "<C-f>")
+    test.assert(a.buf.top > 6)
+    type_keys(var a, "<C-b>")
+    type_keys(var a, "<C-e><C-y>")
+    type_keys(var a, "zt")
+    test.assert_eq(a.buf.top, a.modal.line)
+    todoapp.app_resize(var a, 5)
+    test.assert(a.modal.line < a.buf.top + 5)
+    todoapp.app_resize(var a, 0)
+
+@test
+fn test_the_status_names_a_count_and_an_operator() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "2d")
+    test.assert_eq(a.modal.count, 2)
+    test.assert_eq(a.modal.op, OP_DELETE)
+
+@test
+fn test_a_refused_key_rings() [io, fs]
+    var a = app_of(three())
+    type_keys(var a, "Z")
+    test.assert(a.rang)
+
+@test
+fn test_a_configuration_that_is_not_toml_is_named() [io, fs]
+    let a = app_with(three(), "[keys\nalt-a = ")
+    test.assert(str.contains(a.msg, "not TOML"))
+    test.assert_eq(a.conf.valid, false)
+
+@test
+fn test_a_new_file_says_where_it_is() [io, fs]
+    let a = todoapp.app_from_text("/x/todo.md", "", false, todoconf.conf_empty(), 10)
+    test.assert_eq(a.msg, "\"/x/todo.md\" [New]")
+    let b = todoapp.app_from_text("/x/todo.md", "- [ ] a\n", true, todoconf.conf_empty(), 10)
+    test.assert_eq(b.msg, "\"/x/todo.md\" 1L, 8B")
+
+fn numbered(n: Int) -> Str
+    var parts: [Str] = []
+    for i in 0..n
+        list.push(parts, "- [ ] l" + str.from_int(i))
+    str.join(parts, "\n") + "\n"
+
+@test
+fn test_the_window_stays_inside_a_file_that_gets_shorter() [io, fs]
+    var parts: [Str] = []
+    for i in 0..28
+        list.push(parts, "- [ ] open " + str.from_int(i))
+    list.push(parts, "- [x] done a")
+    list.push(parts, "- [x] done b")
+    var a = app_of(str.join(parts, "\n") + "\n")
+    type_keys(var a, "G")
+    test.assert_eq(a.buf.top, 20)
+    type_keys(var a, ":done<CR>")
+    test.assert_eq(list.len(a.buf.vis), 2)
+    test.assert(a.buf.top <= 1)
+
+@test
+fn test_a_put_finds_its_rows_among_the_last_thirty_two_captures() [io, fs]
+    var a = app_of(numbered(40))
+    type_keys(var a, "\"ayy")
+    for i in 1..34
+        type_keys(var a, "jyy")
+    type_keys(var a, "G\"ap")
+    test.case("the oldest capture is gone, so the line comes back as a note")
+    test.assert_eq(lines(a)[40], "l0")
+    test.case("a newer one is still a task")
+    type_keys(var a, "2Gyyp")
+    test.assert_eq(lines(a)[2], "- [ ] l1")
+
+@test
+fn test_typing_a_prefix_on_a_note_makes_a_task() [io, fs]
+    var a = app_of("")
+    type_keys(var a, "i- [ ] abc<Esc>")
+    test.assert_eq(lines(a), ["- [ ] abc"])
+    test.assert_eq(todobuf.buf_row_at(a.buf, 0).kind, ROW_OPEN)
+    type_keys(var a, "<Space>")
+    test.assert_eq(lines(a), ["- [x] abc"])
+
+@test
+fn test_scrolling_stops_at_the_ends() [io, fs]
+    var a = app_of(numbered(30))
+    type_keys(var a, "<C-y>")
+    test.assert_eq(a.buf.top, 0)
+    type_keys(var a, "99<C-e>")
+    test.assert_eq(a.modal.line, 29)
+    test.assert(a.buf.top >= 20)
+
+@test
+fn test_actions_that_do_not_change_the_text_leave_it_alone() [io, fs]
+    var a = app_of(three())
+    let none: [Action] = [MoveCursor(line: 1, col: 1), Undo, Redo, SetMode(mode: 1),
+        Search(forward: true, pattern: "a", whole_word: false, count: 1),
+        EnterCommandLine(kind: 0, initial: ""), Yank(span: Span.chars(0, 0, 0, 2)), Bell]
+    for act in none
+        todobuf.buf_apply(var a.buf, act)
+    test.assert_eq(lines(a), three_lines())
+    test.assert_eq(a.buf.bells, 1)
+
+@test
+fn test_an_insert_past_the_end_of_a_text_goes_at_the_end() [io, fs]
+    var a = app_of("- [ ] ab\n")
+    todobuf.buf_apply(var a.buf, Insert(line: 0, col: 99, text: "c"))
+    test.assert_eq(lines(a), ["- [ ] abc"])
+
+@test
+fn test_the_window_top_is_kept_inside_the_text() [io, fs]
+    var a = app_of(numbered(30))
+    todobuf.buf_apply(var a.buf, ScrollBy(lines: 99))
+    test.assert_eq(a.buf.top, 29)
+    todobuf.buf_apply(var a.buf, ScrollBy(lines: 0 - 99))
+    test.assert_eq(a.buf.top, 0)
+
+@test
+fn test_a_backward_search_wraps_on_one_line() [io, fs]
+    var a = app_of("- [ ] ab ab\n")
+    type_keys(var a, "?ab<CR>")
+    test.assert_eq(at(a), "0,3")
+    test.case("a whole word does not match inside a longer word")
+    var b = app_of("- [ ] cat concat cat\n")
+    type_keys(var b, "*")
+    test.assert_eq(at(b), "0,11")
+    type_keys(var b, "*")
+    test.assert_eq(at(b), "0,0")

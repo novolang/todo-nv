@@ -1,0 +1,52 @@
+[package]
+name        = "todo-nv"
+version     = "0.1.0"
+description = "A full-screen terminal todo list over a Markdown file: tasks are the lines of the form `- [ ] text` and `- [x] text`, every other line is kept byte for byte, Space marks and unmarks a task, and the keys are Vim's, through vim-motions-nv. Insert mode takes Alt chords from a configuration file, so that a keyboard without a letter can type it."
+license     = "Apache-2.0"
+
+# `experimental` because no other program has read a file this one wrote
+# and the keys have not been used outside this repository.
+stability   = "experimental"
+
+# `app`: a program that nothing depends on.  It reads and writes a file
+# and takes over the terminal, so its effects are `io` and `fs`.
+layer       = "app"
+
+category    = "terminal"
+
+tags        = ["todo", "markdown", "tui", "vim", "terminal", "checklist", "task-list"]
+repository  = "https://github.com/novolang/todo-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.25.0"
+
+# The program is `src/main.nv`.  `novo install todo-nv --bin todo` places
+# it as `todo`.
+main        = "src/main.nv"
+
+[[bin]]
+name = "todo"
+path = "src/main.nv"
+
+[docs.pages]
+"README.md" = "A terminal todo list over a Markdown file, with Vim's keys"
+
+[dependencies]
+# Vim's modal editing model: a key in, actions out.  Developed beside
+# this package, so it is named by path until it is published.
+vim-motions-nv = { path = "../vim-motions-nv" }
+
+# The terminal: raw mode, the alternate screen, the size and the read loop.
+termios-nv = "^0.1.0"
+
+# The keystroke type and its decoder.
+keymap-nv = "^0.2.2"
+
+# The screen: a buffer of cells, the difference between two frames and the
+# bytes for it.
+tui-nv = "^0.2.4"
+
+# The style of a cell.
+ansi-nv = "^0.2.3"
+
+# The width of a character on the screen.
+textwrap-nv = "^0.1.0"

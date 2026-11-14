@@ -1,0 +1,33 @@
+// main.nv — the program `todo`.
+
+use std.env
+use std.io
+use std.process
+use tioattrs
+use tiosize
+use todocli
+use todoterm
+
+// The entry point reads the arguments, takes the terminal and runs the
+// app on it.  The suites run the same code through `todocli.cli_parse`,
+// `todocli.cli_app` and `todoterm.term_run`.
+// cov: skip — the entry point needs the real standard input and process
+fn main() [io, fs]
+    let args = todocli.cli_parse(env.user_args(), todocli.cli_find(""), env.get_or("TODO_FILE", ""), env.home())
+    if args.error != ""
+        io.eprintln("todo: " + args.error)
+        process.exit(2)
+    else if args.help
+        io.println(todocli.cli_usage(env.home()))
+    else if args.version
+        io.println("todo " + todocli.VERSION)
+    else
+        match tioattrs.stdin_terminal()
+            Err(_) =>
+                io.eprintln("todo: standard input is not a terminal")
+                process.exit(1)
+            Ok(t)  =>
+                tiosize.watch_size()
+                let code = todoterm.term_run(t, todocli.cli_app(args, 20))
+                if code != 0
+                    process.exit(code)

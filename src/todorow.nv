@@ -1,0 +1,184 @@
+// todorow.nv — one line of the file, and the task it may be.
+//
+// A task is a line of the form `- [ ] text` or `- [x] text`, as GitHub
+// Flavored Markdown writes a task list item.  The bullet is `-`, `*` or
+// `+`, blanks may come before it, and exactly one space follows the
+// closing bracket.  The part of the line before the text is the prefix,
+// and the cursor never enters it.  Every other line is a note, and its
+// prefix is empty.
+//
+// A row keeps the bytes it was read from for as long as it is not edited,
+// so that a line holding bytes that are not UTF-8 is written back as it
+// was.  An edited row is written from its codepoints.  A row is never
+// changed in place: every edit answers a new row, which is what lets the
+// undo stack hold the rows themselves.
+
+use std.list
+use std.str
+use vimtext
+
+// A line that is not a task.
+pub const ROW_NOTE = 0
+// A task whose box is empty.
+pub const ROW_OPEN = 1
+// A task whose box holds `x` or `X`.
+pub const ROW_DONE = 2
+
+// TodoRow is a line of the file.  `cps` holds every codepoint of the line
+// without its line ending, `raw` the bytes it was read from, `eol` the
+// line ending it had (`"\n"`, `"\r\n"`, or empty for a last line with
+// none), and `plen` the number of codepoints in the prefix.  `raw` is
+// meaningful only while `edited` is false.
+pub struct TodoRow
+    cps: [Int]
+    raw: Str
+    eol: Str
+    plen: Int
+    kind: Int
+    edited: Bool
+    pinned: Bool
+
+// prefix_len is the number of codepoints that make the prefix of a task
+// line, or zero when the line is not a task.
+pub fn prefix_len(cps: [Int]) -> Int
+    let n = list.len(cps)
+    var i = 0
+    while i < n and (cps[i] == ' ' or cps[i] == '\t')
+        i = i + 1
+    if i + 6 > n
+        return 0
+    let bullet = cps[i]
+    let box = cps[i + 3]
+    if (bullet == '-' or bullet == '*' or bullet == '+') and cps[i + 1] == ' ' and cps[i + 2] == '[' and (box == ' ' or box == 'x' or box == 'X') and cps[i + 4] == ']' and cps[i + 5] == ' '
+        i + 6
+    else
+        0
+
+// kind_of is the kind of a line with a prefix of `plen` codepoints.
+fn kind_of(cps: [Int], plen: Int) -> Int
+    if plen == 0
+        ROW_NOTE
+    else if cps[plen - 3] == ' '
+        ROW_OPEN
+    else
+        ROW_DONE
+
+// row_of_bytes is the row for a line as it was read.
+pub fn row_of_bytes(raw: Str, eol: Str) -> TodoRow
+    let cps = vimtext.decode_utf8(raw)
+    let plen = prefix_len(cps)
+    TodoRow { cps: cps,
+        raw: raw,
+        eol: eol,
+        plen: plen,
+        kind: kind_of(cps, plen),
+        edited: false,
+        pinned: false }
+
+// row_of_cps is the row for a line made of codepoints.
+pub fn row_of_cps(cps: [Int], eol: Str) -> TodoRow
+    let plen = prefix_len(cps)
+    TodoRow { cps: cps,
+        raw: "",
+        eol: eol,
+        plen: plen,
+        kind: kind_of(cps, plen),
+        edited: true,
+        pinned: false }
+
+// row_bytes is the line as it is written to the file, without its ending.
+pub fn row_bytes(r: TodoRow) -> Str
+    if r.edited
+        vimtext.encode_utf8(r.cps)
+    else
+        r.raw
+
+// row_is_task says whether a row is a task.
+pub fn row_is_task(r: TodoRow) -> Bool
+    r.kind != ROW_NOTE
+
+// row_text is the codepoints after the prefix.
+pub fn row_text(r: TodoRow) -> [Int]
+    r.cps[r.plen:]
+
+// row_text_len is the number of codepoints after the prefix.
+pub fn row_text_len(r: TodoRow) -> Int
+    list.len(r.cps) - r.plen
+
+// row_prefix is the codepoints of the prefix.
+pub fn row_prefix(r: TodoRow) -> [Int]
+    r.cps[0:r.plen]
+
+// row_with_text is the row whose prefix is this row's and whose text is
+// the codepoints given.
+pub fn row_with_text(r: TodoRow, text: [Int]) -> TodoRow
+    row_pinned(row_of_cps([...row_prefix(r), ...text], r.eol), r.pinned)
+
+// row_toggled is a task with its box turned over.  A note is answered
+// unchanged.  The prefix before the box is all ASCII, so the box is at the
+// same offset in the bytes as in the codepoints.
+pub fn row_toggled(r: TodoRow) -> TodoRow
+    if r.kind == ROW_NOTE
+        return r
+    let at = r.plen - 3
+    let ch = if r.kind == ROW_OPEN
+        'x'
+    else
+        ' '
+    var cps = list.clone(r.cps)
+    cps[at] = ch
+    var raw = r.raw
+    if not r.edited
+        raw = str.slice(r.raw, 0, at) + str.from_char(ch) + str.slice(r.raw, at + 1, str.len(r.raw))
+    TodoRow { cps: cps,
+        raw: raw,
+        eol: r.eol,
+        plen: r.plen,
+        kind: kind_of(cps, r.plen),
+        edited: r.edited,
+        pinned: r.pinned }
+
+// row_pinned is the row set to stay on show whatever the filter is.  A row
+// made by an edit is pinned, so that a task opened under the filter of done
+// tasks is not lost from sight as it is typed.
+pub fn row_pinned(r: TodoRow, pinned: Bool) -> TodoRow
+    TodoRow { cps: r.cps,
+        raw: r.raw,
+        eol: r.eol,
+        plen: r.plen,
+        kind: r.kind,
+        edited: r.edited,
+        pinned: pinned }
+
+// row_marked is a task with its box set to done or open.
+pub fn row_marked(r: TodoRow, done: Bool) -> TodoRow
+    if (r.kind == ROW_DONE) == done
+        r
+    else
+        row_toggled(r)
+
+// open_prefix is the prefix of a new task written beside this row: the
+// same blanks and bullet, with an empty box.  A note has none.
+pub fn open_prefix(r: TodoRow) -> [Int]
+    if r.kind == ROW_NOTE
+        return []
+    var p = list.clone(row_prefix(r))
+    p[r.plen - 3] = ' '
+    p
+
+// new_task is a task with an empty box and this text.
+pub fn new_task(text: Str, eol: Str) -> TodoRow
+    row_of_cps([...vimtext.decode_utf8("- [ ] "), ...vimtext.decode_utf8(text)], eol)
+
+// indent_of is the width of the blanks that begin a row, a tab counting as
+// four columns.
+pub fn indent_of(r: TodoRow) -> Int
+    var w = 0
+    for c in r.cps
+        if c == ' '
+            w = w + 1
+        else if c == '\t'
+            w = w + 4
+        else
+            break
+    w

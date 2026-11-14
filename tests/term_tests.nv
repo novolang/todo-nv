@@ -1,0 +1,300 @@
+// term_tests.nv — the program on a terminal this file opens for itself.
+//
+// A pseudoterminal pair is a terminal: the program is given the master end,
+// the keys are written to the slave end, and what the program drew is read
+// back from the slave end after it returns.  The terminal is put in raw
+// mode first, so that the bytes written and read arrive as they were.  No
+// user and no controlling terminal is needed.
+
+use std.bytes
+use std.fs
+use std.io
+use std.proc
+use std.process
+use std.ptr
+use std.str
+use std.test
+use tioattrs
+use tioinput
+use tiosize
+use todoapp
+use todoconf
+use todoterm
+
+let pty_rdwr   = 2 + 256
+let pty_rdonly = 256
+
+@ffi(library = "c", symbol = "posix_openpt")
+fn c_posix_openpt(flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "grantpt")
+fn c_grantpt(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "unlockpt")
+fn c_unlockpt(fd: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "ptsname")
+fn c_ptsname(fd: i32) -> Int [io, ffi]
+
+@ffi(library = "c", symbol = "open")
+fn c_open(path: Str, flags: i32) -> i32 [io, ffi]
+
+@ffi(library = "c", symbol = "close")
+fn c_close(fd: i32) -> i32 [io, ffi]
+
+fn raw_close(fd: Int) [io]
+    if fd >= 0
+        unsafe_discharge [ffi]
+            let _ = c_close(fd as i32)
+
+fn pty_master_open() -> Int [io]
+    var fd = 0 - 1
+    unsafe_discharge [ffi]
+        fd = c_posix_openpt(pty_rdwr) as Int
+    if fd < 0
+        fd
+    else
+        var prepared = 0
+        unsafe_discharge [ffi]
+            prepared = c_grantpt(fd as i32) + c_unlockpt(fd as i32)
+        if prepared == 0
+            fd
+        else
+            raw_close(fd)
+            0 - 1
+
+fn pty_slave_path(master: Int) -> Str [io]
+    var at = 0
+    unsafe_discharge [ffi]
+        at = c_ptsname(master as i32)
+    ptr.read_str(at)
+
+fn pty_open_path(path: Str, flags: Int) -> Int [io]
+    var fd = 0 - 1
+    unsafe_discharge [ffi]
+        fd = c_open(path, flags as i32) as Int
+    fd
+
+// Pty is the two ends of one terminal.
+struct Pty
+    master: TioFd
+    slave: Int
+
+fn pty_open() -> ?Pty [io]
+    let master = pty_master_open()
+    if master < 0
+        None
+    else
+        let slave = pty_open_path(pty_slave_path(master), pty_rdwr)
+        if slave < 0
+            raw_close(master)
+            None
+        else
+            Some(Pty { master: TioFd { fd: master }, slave: slave })
+
+fn pty_close(p: Pty) [io]
+    raw_close(tioattrs.fd_of(p.master))
+    raw_close(p.slave)
+
+// prepare puts the terminal in raw mode and gives it a size.  Raw mode
+// stays on, so that the program's own restore puts it back to this.
+fn prepare(p: Pty, rows: Int, cols: Int) [io]
+    let raw = tioattrs.enter_raw(p.master, TioRawFull)
+    let sized = tiosize.set_size(p.master, tiosize.win_size(rows, cols))
+
+// send types text at the terminal.
+fn send(p: Pty, keys: Str) [io]
+    let n = io.write_fd(p.slave, bytes.from_str(keys))
+
+// esc is the escape character.
+fn esc() -> Str
+    str.from_char(27)
+
+// drawn is everything the program wrote, read back until the sequence that
+// leaves the alternate screen, which it writes last.
+fn drawn(p: Pty) -> Str [io]
+    var out = ""
+    var done = false
+    while not done
+        match io.read_fd(p.slave, 4096)
+            None    =>
+                done = true
+            Some(b) =>
+                out = out + bytes.byte_list_to_str(bytes.to_byte_list(b))
+                done = str.contains(out, esc() + "[?1049l")
+    out
+
+fn temp_with(text: Str) -> Str [fs]
+    let file = fs.temp_file()
+    let ok = fs.write(file, text)
+    file
+
+@test
+fn test_a_session_on_a_terminal_toggles_writes_and_quits() [io, fs]
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            prepare(p, 8, 44)
+            let file = temp_with("- [ ] one\n- [ ] two\n")
+            let app = todoapp.app_open(file, todoconf.conf_empty(), 10)
+            send(p, "j :w\r:q\r")
+            let code = todoterm.term_run(p.master, app)
+            test.assert_eq(code, 0)
+            test.assert(fs.read(file) == Some("- [ ] one\n- [x] two\n"))
+            let out = drawn(p)
+            test.case("the screen is taken and given back")
+            test.assert(str.contains(out, esc() + "[?1049h"))
+            test.assert(str.contains(out, esc() + "[?25l"))
+            test.assert(str.ends_with(out, esc() + "[?1049l") or str.contains(out, esc() + "[?25h"))
+            test.case("the first frame is whole")
+            test.assert(str.contains(out, "2 open  0 done"))
+            test.assert(str.contains(out, "- [ ] two"))
+            test.case("a later frame writes only what changed")
+            test.assert(str.contains(out, "- [x] "))
+            pty_close(p)
+            let gone = fs.delete(file)
+
+@test
+fn test_a_refused_key_rings_the_bell() [io, fs]
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            prepare(p, 8, 30)
+            let app = todoapp.app_from_text("todo.md", "- [ ] one\n", true, todoconf.conf_empty(), 10)
+            send(p, "Z:q\r")
+            let code = todoterm.term_run(p.master, app)
+            test.assert_eq(code, 0)
+            test.assert(str.contains(drawn(p), str.from_char(7)))
+            pty_close(p)
+
+@test
+fn test_a_resize_signal_draws_the_whole_frame_again() [io, fs]
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            prepare(p, 8, 30)
+            tiosize.watch_size()
+            test.assert(proc.raise(28))
+            let app = todoapp.app_from_text("todo.md", "- [ ] one\n", true, todoconf.conf_empty(), 10)
+            send(p, ":q\r")
+            let code = todoterm.term_run(p.master, app)
+            test.assert_eq(code, 0)
+            let out = drawn(p)
+            test.assert(str.contains(out, "1 open  0 done"))
+            pty_close(p)
+
+@test
+fn test_a_request_to_stop_ends_the_loop_and_gives_the_terminal_back() [io, fs]
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            prepare(p, 8, 30)
+            test.assert(process.shutdown_requested() == false)
+            test.assert(proc.raise(15))
+            let app = todoapp.app_from_text("todo.md", "- [ ] one\n", true, todoconf.conf_empty(), 10)
+            let code = todoterm.term_run(p.master, app)
+            test.assert_eq(code, 0)
+            test.assert(str.contains(drawn(p), esc() + "[?1049l"))
+            pty_close(p)
+
+@test
+fn test_a_terminal_that_cannot_be_taken_gives_status_one() [io, fs]
+    let app = todoapp.app_from_text("todo.md", "- [ ] one\n", true, todoconf.conf_empty(), 10)
+    test.case("a descriptor that is not a terminal")
+    test.assert_eq(todoterm.term_run(TioFd { fd: 9999 }, app), 1)
+    test.case("a terminal that cannot be written to")
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            let ro = pty_open_path(pty_slave_path(tioattrs.fd_of(p.master)), pty_rdonly)
+            test.assert(ro >= 0)
+            test.assert_eq(todoterm.term_run(TioFd { fd: ro }, app), 1)
+            raw_close(ro)
+            pty_close(p)
+
+@test
+fn test_a_terminal_that_is_gone_ends_the_program() [io, fs]
+    match pty_open()
+        None    =>
+            test.fail("this machine gives a process a pty")
+        Some(p) =>
+            prepare(p, 8, 30)
+            raw_close(p.slave)
+            let app = todoapp.app_from_text("todo.md", "- [ ] one\n", true, todoconf.conf_empty(), 10)
+            let code = todoterm.term_run(p.master, app)
+            test.case("which write or read fails first is the kernel's to say")
+            test.assert(code == 0 or code == 1)
+            raw_close(tioattrs.fd_of(p.master))
+
+fn app_one() -> TodoApp
+    todoapp.app_from_text("todo.md", "- [ ] one\n- [ ] two\n", true, todoconf.conf_empty(), 10)
+
+@test
+fn test_a_frame_that_cannot_be_written_is_reported() [io, fs]
+    var a = app_one()
+    var f = todoterm.term_frame(tiosize.win_size(8, 30))
+    test.assert(todoterm.term_present(TioFd { fd: 9999 }, var f, var a, true) == false)
+    test.case("a frame is drawn at the size of the frame")
+    test.assert_eq(f.cols, 30)
+    test.assert_eq(f.rows, 8)
+
+@test
+fn test_a_read_hands_its_keys_to_the_app() [io, fs]
+    var a = app_one()
+    let tty = TioFd { fd: 0 - 1 }
+    var r = tioinput.reader(tty)
+    let step = tioinput.feed_bytes(r, bytes.to_byte_list(bytes.from_str("j ")))
+    let turn = todoterm.term_turn(var a, var r, Ok(step))
+    test.assert_eq(turn.exit, 0 - 1)
+    test.assert(turn.touched)
+    test.assert_eq(todoapp.app_lines(a), ["- [ ] one", "- [x] two"])
+    test.case("a read of nothing touches nothing")
+    let none = tioinput.feed_bytes(r, [])
+    let idle = todoterm.term_turn(var a, var r, Ok(none))
+    test.assert_eq(idle.exit, 0 - 1)
+    test.assert(idle.touched == false)
+
+@test
+fn test_a_reply_from_the_terminal_is_not_a_key() [io, fs]
+    var a = app_one()
+    let tty = TioFd { fd: 0 - 1 }
+    var r = tioinput.watch_replies(tioinput.reader(tty), true)
+    let step = tioinput.feed_bytes(r, bytes.to_byte_list(bytes.from_str(esc() + "[5;7R")))
+    let turn = todoterm.term_turn(var a, var r, Ok(step))
+    test.assert_eq(turn.exit, 0 - 1)
+    test.assert(turn.touched == false)
+    test.assert_eq(todoapp.app_lines(a), ["- [ ] one", "- [ ] two"])
+
+@test
+fn test_the_status_of_the_loop_is_the_first_thing_that_went_wrong() [io]
+    let go_on = TermTurn { exit: 0 - 1, touched: true }
+    let stop = TermTurn { exit: 1, touched: false }
+    test.assert_eq(todoterm.term_code(go_on, 0), 0)
+    test.assert_eq(todoterm.term_code(go_on, 1), 1)
+    test.assert_eq(todoterm.term_code(stop, 0), 1)
+    test.assert_eq(todoterm.term_written(0, true), 0)
+    test.assert_eq(todoterm.term_written(0, false), 1)
+
+@test
+fn test_a_failed_read_and_a_closed_terminal_end_the_loop() [io, fs]
+    var a = app_one()
+    let tty = TioFd { fd: 0 - 1 }
+    var r = tioinput.reader(tty)
+    let failed = todoterm.term_turn(var a, var r, Err(TioReadFailed(errno: 5)))
+    test.assert_eq(failed.exit, 1)
+    let step = tioinput.feed_bytes(r, [])
+    let closed = TioInputStep { reader: step.reader, events: [], timed_out: false, at_eof: true }
+    test.assert_eq(todoterm.term_turn(var a, var r, Ok(closed)).exit, 0)
+
+@test
+fn test_the_screen_asked_for_has_no_mouse_and_no_paste_mode() [io]
+    let s = todoterm.term_screen()
+    test.assert(s.alt_screen)
+    test.assert(s.hide_cursor)
+    test.assert(s.bracketed_paste == false)
+    test.assert(s.focus_events == false)

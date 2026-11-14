@@ -1,0 +1,178 @@
+// buffer_tests.nv — the buffer and the row called directly, without keys.
+
+use std.list
+use std.test
+use vimmodal
+use vimstep
+use vimtext
+use todorow
+use todobuf
+use todoapp
+use todoconf
+use todoview
+
+fn mixed() -> TodoBuf
+    todobuf.buf_open("# h\n- [ ] a\n- [x] b\n- [ ] c\nnote\n- [x] d\n", 10)
+
+fn texts(b: TodoBuf) -> [Str]
+    var out: [Str] = []
+    for r in b.rows
+        list.push(out, todorow.row_bytes(r))
+    out
+
+@test
+fn test_the_prefix_of_a_line() [io]
+    test.assert_eq(todorow.prefix_len(vimtext.decode_utf8("- [ ] x")), 6)
+    test.assert_eq(todorow.prefix_len(vimtext.decode_utf8("  + [X] x")), 8)
+    test.assert_eq(todorow.prefix_len(vimtext.decode_utf8("- [ ]")), 0)
+    test.assert_eq(todorow.prefix_len([]), 0)
+
+@test
+fn test_a_row_made_from_codepoints_is_written_from_them() [io]
+    let r = todorow.row_of_cps(vimtext.decode_utf8("- [x] é"), "\r\n")
+    test.assert(r.edited)
+    test.assert_eq(r.kind, ROW_DONE)
+    test.assert_eq(r.eol, "\r\n")
+    test.assert_eq(todorow.row_bytes(r), "- [x] é")
+
+@test
+fn test_a_row_can_be_pinned_and_unpinned() [io]
+    let r = todorow.row_of_bytes("- [ ] a", "\n")
+    test.assert(r.pinned == false)
+    let p = todorow.row_pinned(r, true)
+    test.assert(p.pinned)
+    test.assert_eq(todorow.row_bytes(p), "- [ ] a")
+    test.assert(todorow.row_pinned(p, false).pinned == false)
+    test.case("an edit and a toggle keep the pin")
+    test.assert(todorow.row_with_text(p, [0x62]).pinned)
+    test.assert(todorow.row_toggled(p).pinned)
+
+@test
+fn test_the_tasks_are_counted() [io]
+    let b = mixed()
+    test.assert_eq(todobuf.buf_open_count(b), 2)
+    test.assert_eq(todobuf.buf_done_count(b), 2)
+
+@test
+fn test_toggle_turns_over_the_tasks_in_a_range() [io]
+    var b = mixed()
+    test.assert_eq(todobuf.buf_toggle(var b, 0, 3, 0, 0), 3)
+    test.assert_eq(texts(b), ["# h", "- [x] a", "- [ ] b", "- [x] c", "note", "- [x] d"])
+    test.assert(todobuf.buf_is_changed(b))
+    test.case("a range of notes changes nothing and begins no undo step")
+    var c = mixed()
+    test.assert_eq(todobuf.buf_toggle(var c, 0, 0, 0, 0), 0)
+    test.assert(todobuf.buf_is_changed(c) == false)
+    test.assert_eq(list.len(c.undo), 0)
+
+@test
+fn test_an_undo_step_is_begun_by_a_mark_and_the_file_is_saved_by_a_save() [io]
+    var b = mixed()
+    todobuf.buf_mark(var b, 2, 1)
+    test.assert_eq(list.len(b.undo), 1)
+    test.assert_eq(b.undo_at, [2, 1])
+    test.assert(todobuf.buf_is_changed(b))
+    todobuf.buf_saved(var b)
+    test.assert(todobuf.buf_is_changed(b) == false)
+
+@test
+fn test_filters_choose_the_rows_on_show() [io]
+    var b = mixed()
+    test.assert(todobuf.buf_set_filter(var b, FILTER_DONE))
+    test.assert_eq(b.vis, [2, 5])
+    test.assert_eq(b.line_count(), 2)
+    test.assert_eq(todorow.row_bytes(todobuf.buf_row_at(b, 1)), "- [x] d")
+    test.assert_eq(todobuf.buf_line_of(b, 3), 1)
+    test.assert_eq(todobuf.buf_line_of(b, 9), 1)
+    test.assert(todobuf.buf_set_filter(var b, FILTER_OPEN))
+    test.assert_eq(b.vis, [1, 3])
+    test.case("a row changed under the filter is dropped by the next refilter")
+    todobuf.buf_apply(var b, ChangeCase(span: Span.lines(0, 0), kind: 1))
+    b.rows[1] = todorow.row_toggled(b.rows[1])
+    todobuf.buf_refilter(var b)
+    test.assert_eq(b.vis, [3])
+    test.case("a filter that shows nothing is left")
+    var c = todobuf.buf_open("# h\n- [ ] a\n", 10)
+    test.assert(todobuf.buf_set_filter(var c, FILTER_DONE) == false)
+    test.assert_eq(c.filter, FILTER_ALL)
+    test.assert_eq(c.vis, [0, 1])
+    c.filter = FILTER_DONE
+    todobuf.buf_refilter(var c)
+    test.assert_eq(c.filter, FILTER_ALL)
+
+@test
+fn test_a_task_is_added_after_the_last_row_or_in_place_of_an_empty_file() [io]
+    var b = mixed()
+    test.assert_eq(todobuf.buf_add_task(var b, "new", 0, 0), 6)
+    test.assert_eq(texts(b)[6], "- [ ] new")
+    var e = todobuf.buf_open("", 10)
+    test.assert_eq(todobuf.buf_add_task(var e, "first", 0, 0), 0)
+    test.assert_eq(texts(e), ["- [ ] first"])
+    test.assert_eq(list.len(e.undo), 1)
+
+@test
+fn test_sort_answers_whether_it_moved_anything() [io]
+    var b = mixed()
+    test.assert(todobuf.buf_sort(var b, 0, 0))
+    test.assert_eq(texts(b), ["# h", "- [ ] a", "- [ ] c", "- [x] b", "note", "- [x] d"])
+    test.assert(todobuf.buf_sort(var b, 0, 0) == false)
+    test.assert_eq(list.len(b.undo), 1)
+
+fn pat(p: Str, forward: Bool, whole: Bool, count: Int, from_line: Int, from_col: Int,
+       var b: TodoBuf) -> TodoHit
+    todobuf.buf_search(var b, from_line, from_col, forward, p, whole, count)
+
+@test
+fn test_a_search_finds_the_nth_match_from_a_place() [io]
+    var b = todobuf.buf_open("- [ ] ab ab\nxx ab\n- [ ] cab ab\n", 10)
+    let first = pat("ab", true, false, 1, 0, 0, var b)
+    test.assert(first.found)
+    test.assert_eq(first.line, 0)
+    test.assert_eq(first.col, 3)
+    let third = pat("ab", true, false, 3, 0, 0, var b)
+    test.assert_eq(third.line, 2)
+    test.assert_eq(third.col, 1)
+    test.case("a whole word skips the match inside a word")
+    let whole = pat("ab", true, true, 1, 1, 3, var b)
+    test.assert_eq(whole.line, 2)
+    test.assert_eq(whole.col, 4)
+    test.case("backward")
+    let back = pat("ab", false, false, 1, 1, 0, var b)
+    test.assert_eq(back.line, 0)
+    test.assert_eq(back.col, 3)
+    test.case("an empty pattern is the last one")
+    let again = pat("", true, false, 1, 0, 3, var b)
+    test.assert_eq(again.line, 1)
+    test.assert_eq(again.col, 3)
+    test.case("a pattern that is not there")
+    test.assert(pat("zz", true, false, 1, 0, 0, var b).found == false)
+    test.case("a count past the last match wraps around")
+    test.assert(pat("ab", true, false, 9, 0, 0, var b).found)
+    test.case("no pattern yet")
+    var fresh = todobuf.buf_open("abc\n", 10)
+    test.assert(pat("", true, false, 1, 0, 0, var fresh).found == false)
+
+@test
+fn test_a_step_that_asks_for_a_search_is_answered() [io]
+    var b = todobuf.buf_open("- [ ] one\n- [ ] two\n", 10)
+    let m = vimmodal.modal_new()
+    let s = vimstep.step_code(m, b, '/')
+    var typed = vimstep.cmdline_done(s.modal, b, "two")
+    let after = todobuf.buf_apply_all(var b, typed.modal, typed.actions)
+    test.assert_eq(after.line, 1)
+    test.assert(b.missed == false)
+    var gone = vimstep.cmdline_done(vimstep.step_code(m, b, '/').modal, b, "nine")
+    let stay = todobuf.buf_apply_all(var b, gone.modal, gone.actions)
+    test.assert_eq(stay.line, 0)
+    test.assert(b.missed)
+
+@test
+fn test_the_ruler_gives_the_line_the_column_and_how_far_down() [io]
+    var a = todoapp.app_from_text("todo.md", "- [ ] a\n- [ ] b\n- [ ] c\n", true, todoconf.conf_empty(), 10)
+    test.assert_eq(todoview.ruler_text(a), "1,1  0%")
+    a.modal = vimstep.set_cursor(a.modal, a.buf, 1, 0)
+    test.assert_eq(todoview.ruler_text(a), "2,1  50%")
+    a.modal = vimstep.set_cursor(a.modal, a.buf, 2, 3)
+    test.assert_eq(todoview.ruler_text(a), "3,1  100%")
+    let one = todoapp.app_from_text("todo.md", "- [ ] a\n", true, todoconf.conf_empty(), 10)
+    test.assert_eq(todoview.ruler_text(one), "1,1  100%")

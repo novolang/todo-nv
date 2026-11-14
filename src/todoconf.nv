@@ -1,0 +1,79 @@
+// todoconf.nv — the configuration file.
+//
+// The file is TOML.  Its `[keys]` table maps an Alt chord to the text a
+// key press inserts in Insert mode, Replace mode and the command line:
+//
+//     [keys]
+//     alt-a = "å"
+//     alt-A = "Å"
+//
+// The name is `alt-` and the character that was pressed with Alt held.
+// The character is a letter, a digit, `_` or `-`, because TOML allows no
+// other in a bare key.  A terminal sends Alt and a letter as Escape and
+// the letter, and keymap-nv decodes the pair, so the chord arrives as one
+// key.
+
+use std.fs
+use std.list
+use std.str
+use std.toml
+
+// TodoConf is the chords of a configuration file.  `chords` holds the
+// codepoint of each key and `texts` the text it inserts.  `valid` is false
+// when the file exists and is not TOML.
+pub struct TodoConf
+    chords: [Int]
+    texts: [Str]
+    valid: Bool
+
+// conf_empty is the configuration with no chords.
+pub fn conf_empty() -> TodoConf
+    TodoConf { chords: [], texts: [], valid: true }
+
+// is_bare says whether a character may follow `alt-` in a bare TOML key.
+fn is_bare(c: Int) -> Bool
+    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_' or c == '-'
+
+// conf_parse reads the text of a configuration file.  Text that is not TOML
+// gives no chords and `valid` false.
+pub fn conf_parse(src: Str) -> TodoConf
+    match toml.parse(src)
+        None      =>
+            TodoConf { chords: [], texts: [], valid: false }
+        Some(cfg) =>
+            var chords: [Int] = []
+            var texts: [Str] = []
+            match toml.get_table(cfg, "keys")
+                None       =>
+                    return conf_empty()
+                Some(keys) =>
+                    for c in '!'..='~'
+                        if is_bare(c)
+                            match toml.get_str(keys, "alt-" + str.from_char(c))
+                                Some(text) =>
+                                    list.push(chords, c)
+                                    list.push(texts, text)
+                                None       =>
+                                    continue
+            TodoConf { chords: chords, texts: texts, valid: true }
+
+// conf_path is the configuration file of the user: `~/.config/todo/config.toml`.
+pub fn conf_path(home: Str) -> Str
+    home + "/.config/todo/config.toml"
+
+// conf_load reads a configuration file.  A file that is not there gives the
+// configuration with no chords.
+pub fn conf_load(path: Str) -> TodoConf [fs]
+    match fs.read(path)
+        Some(src) =>
+            conf_parse(src)
+        None      =>
+            conf_empty()
+
+// conf_chord is the text a chord inserts, or the empty string when the key
+// has none.
+pub fn conf_chord(c: TodoConf, key: Int) -> Str
+    for i in 0..list.len(c.chords)
+        if c.chords[i] == key
+            return c.texts[i]
+    ""

@@ -1,0 +1,101 @@
+// speed_tests.nv — a file of 5,000 lines opens, moves to the end, turns a
+// task over and is saved in under 50 milliseconds each.  The times are
+// printed, and each is the best of three runs, so that a busy machine does
+// not decide the result.
+
+use std.fs
+use std.list
+use std.str
+use std.test
+use std.time
+use vimkey
+use todoapp
+use todoconf
+use todoview
+
+fn big_text(n: Int) -> Str
+    var parts: [Str] = []
+    for i in 0..n
+        if i % 50 == 0
+            list.push(parts, "## Section " + str.from_int(i / 50))
+        else if i % 50 == 1
+            list.push(parts, "")
+        else if i % 7 == 0
+            list.push(parts, "A note on line " + str.from_int(i))
+        else if i % 3 == 0
+            list.push(parts, "- [x] done task " + str.from_int(i) + " with some words in it")
+        else if i % 5 == 0
+            list.push(parts, "  - [ ] nested task " + str.from_int(i))
+        else
+            list.push(parts, "- [ ] open task " + str.from_int(i) + " with some words in it")
+    str.join(parts, "\n") + "\n"
+
+fn type_keys(var a: TodoApp, keys: Str) [fs]
+    for k in vimkey.keys_of(keys)
+        todoapp.app_key(var a, k)
+
+fn open_app(text: Str) -> TodoApp
+    todoapp.app_from_text("/nonexistent-directory/todo.md", text, true, todoconf.conf_empty(), 40)
+
+fn ms(since: Float) -> Float [time]
+    time.elapsed_since(since) * 1000.0
+
+fn show(label: Str, t: Float) [io]
+    println("  " + label + ": " + str.from_float(t) + " ms")
+
+@test
+fn test_a_file_of_five_thousand_lines_is_quick() [io, fs, time]
+    let text = big_text(5000)
+    test.assert(str.len(text) > 100000)
+    var best_open = 1000000.0
+    var best_end = 1000000.0
+    var best_toggle = 1000000.0
+    var best_save = 1000000.0
+    var best_frame = 1000000.0
+    var best_undo = 1000000.0
+    let file = fs.temp_file()
+    for run in 0..3
+        let t0 = time.now()
+        var a = open_app(text)
+        let open_ms = ms(t0)
+        let t1 = time.now()
+        type_keys(var a, "G")
+        let end_ms = ms(t1)
+        test.assert_eq(a.modal.line, 4999)
+        let t2 = time.now()
+        type_keys(var a, "<Space>")
+        let toggle_ms = ms(t2)
+        let t3 = time.now()
+        a.path = file
+        type_keys(var a, ":w<CR>")
+        let save_ms = ms(t3)
+        let t4 = time.now()
+        let frame = todoview.view_draw(a, 100, 42)
+        let frame_ms = ms(t4)
+        let t5 = time.now()
+        type_keys(var a, "u")
+        let undo_ms = ms(t5)
+        if open_ms < best_open
+            best_open = open_ms
+        if end_ms < best_end
+            best_end = end_ms
+        if toggle_ms < best_toggle
+            best_toggle = toggle_ms
+        if save_ms < best_save
+            best_save = save_ms
+        if frame_ms < best_frame
+            best_frame = frame_ms
+        if undo_ms < best_undo
+            best_undo = undo_ms
+    println("5,000 lines, best of three:")
+    show("open", best_open)
+    show("G", best_end)
+    show("Space", best_toggle)
+    show(":w", best_save)
+    show("one frame", best_frame)
+    show("u", best_undo)
+    test.assert(best_open < 50.0)
+    test.assert(best_end < 50.0)
+    test.assert(best_toggle < 50.0)
+    test.assert(best_save < 50.0)
+    let gone = fs.delete(file)

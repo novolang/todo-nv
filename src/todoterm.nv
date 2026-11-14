@@ -1,0 +1,161 @@
+// todoterm.nv — the program on a terminal.
+//
+// `term_run` takes the terminal, draws the app and reads keys until the app
+// quits, the terminal closes or the process is asked to stop.  Raw mode and
+// the alternate screen are turned on first and turned off before it
+// returns, on every path out of the loop.  The program is in full raw
+// mode, so Ctrl-C and Ctrl-Z reach it as keys.  A SIGTERM or SIGINT sent
+// from outside ends the loop at the next turn.
+//
+// A change of the terminal's size is a SIGWINCH.  The loop reads it with
+// `tiosize.size_changed`, which installs the handler on its first call, and
+// a program that wants the first resize caught calls `tiosize.watch_size`
+// before `term_run`.
+//
+// Everything written to the terminal is the bytes of a frame that tui-nv
+// built from the difference between two buffers, written in one call, and
+// the screen setup and teardown of termios-nv.
+
+use std.list
+use std.process
+use keydecode
+use sgr
+use tioattrs
+use tioinput
+use tioscreen
+use tiosize
+use tuiarea
+use tuibuf
+use todoapp
+use todoview
+
+// The screen the program asks for: the alternate screen with the terminal's
+// own cursor hidden, since the program draws its own.  Bracketed paste,
+// focus reports and the mouse stay off, so pasted text arrives as keys.
+pub fn term_screen() -> TioScreen
+    TioScreen { alt_screen: true, hide_cursor: true, bracketed_paste: false,
+                focus_events: false, mouse: TioMouseOff, sync_output: true }
+
+// TermFrame is the buffer the terminal shows, the style it was left in and
+// its size.
+pub struct TermFrame
+    var shown: TuiBuffer
+    var style: SgrAttrs
+    var cols: Int
+    var rows: Int
+
+// term_frame is a frame for a terminal of this size, showing nothing yet.
+pub fn term_frame(size: TioWinSize) -> TermFrame
+    TermFrame { shown: tuibuf.buffer_new(tuiarea.rect(0, 0, size.cols, size.rows)),
+                style: sgr.attrs_default(), cols: size.cols, rows: size.rows }
+
+// term_present draws the app and writes what changed since the last frame.
+// The whole frame is written when `full` is set.  A bell is written in front
+// of the frame when a key was refused.  It answers false when the terminal
+// could not be written.
+pub fn term_present(t: TioFd, var f: TermFrame, var a: TodoApp, full: Bool) -> Bool [io]
+    let next = todoview.view_draw(a, f.cols, f.rows)
+    var out: [u8] = []
+    if a.rang
+        list.push(out, 7)
+        a.rang = false
+    let flush = if full
+        tuibuf.buffer_bytes(var out, next, sgr.attrs_default())
+    else
+        tuibuf.patch_bytes(var out, tuibuf.diff(f.shown, next), f.style)
+    f.shown = next
+    f.style = flush.style
+    match tioattrs.write_bytes(t, flush.bytes)
+        Ok(_)  =>
+            true
+        Err(_) =>
+            false
+
+// TermTurn is what one read asked of the loop.  `exit` is the exit status
+// when the loop should end, and -1 when it should go on.  `touched` says
+// whether a key was pressed.
+pub struct TermTurn
+    exit: Int
+    touched: Bool
+
+// term_turn takes the answer of a read: the keys it brought go to the app,
+// and the reader it answered becomes the reader to carry on with.  A read
+// that failed ends the loop with status 1, and a terminal that closed ends
+// it with status 0.
+pub fn term_turn(var a: TodoApp, var r: TioInput,
+                 res: Result<TioInputStep, TioError>) -> TermTurn [fs]
+    match res
+        Err(_)   =>
+            TermTurn { exit: 1, touched: false }
+        Ok(step) =>
+            r = step.reader
+            if step.at_eof
+                return TermTurn { exit: 0, touched: false }
+            var touched = false
+            for ev in step.events
+                match ev
+                    TioKeyEvent(e)   =>
+                        if e.kind == keydecode.KEY_EVENT_PRESSED
+                            todoapp.app_key(var a, e.stroke)
+                            touched = true
+                    TioReplyEvent(_) =>
+                        continue
+            TermTurn { exit: 0 - 1, touched: touched }
+
+// term_code is the status the loop answers after a turn: the turn's own
+// when it ended the loop, and the status so far when it did not.
+pub fn term_code(turn: TermTurn, so_far: Int) -> Int
+    if turn.exit < 0
+        so_far
+    else
+        turn.exit
+
+// term_written is the status so far when the last frame was written, and 1
+// when it was not.
+pub fn term_written(so_far: Int, written: Bool) -> Int
+    if written
+        so_far
+    else
+        1
+
+// loop_keys draws the first frame and then reads keys until the app quits.
+// It answers 1 when the terminal could not be written.
+fn loop_keys(t: TioFd, var a: TodoApp) -> Int [io, fs]
+    var f = term_frame(tiosize.size_or_default(t).size)
+    todoapp.app_resize(var a, f.rows - 2)
+    var alive = term_present(t, var f, var a, true)
+    var code = term_written(0, alive)
+    var r = tioinput.reader(t)
+    while alive and not a.quit and not process.shutdown_requested()
+        var full = false
+        if tiosize.size_changed()
+            f = term_frame(tiosize.size_or_default(t).size)
+            todoapp.app_resize(var a, f.rows - 2)
+            full = true
+        let turn = term_turn(var a, var r, tioinput.read_step(r))
+        let more = turn.exit < 0
+        code = term_code(turn, code)
+        if more and (turn.touched or full)
+            alive = term_present(t, var f, var a, full)
+            code = term_written(code, alive)
+        alive = alive and more
+    code
+
+// term_run runs the app on a terminal and answers the exit status: 0 when
+// the program ended normally, and 1 when the terminal could not be taken
+// or written.
+pub fn term_run(t: TioFd, a0: TodoApp) -> Int [io, fs]
+    var a = a0
+    match tioattrs.enter_raw(t, TioRawFull)
+        Err(_)  =>
+            1
+        Ok(raw) =>
+            var code = 1
+            match tioscreen.enter_screen(t, term_screen())
+                Err(_)     =>
+                    code = 1
+                Ok(screen) =>
+                    code = loop_keys(t, var a)
+                    let left = tioscreen.leave_screen(screen)
+            let back = tioattrs.restore(raw)
+            code
