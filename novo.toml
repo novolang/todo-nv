@@ -33,7 +33,7 @@ path = "src/main.nv"
 [dependencies]
 # Vim's modal editing model: a key in, actions out.  Developed beside
 # this package, so it is named by path until it is published.
-vim-motions-nv = { path = "../vim-motions-nv" }
+vim-motions-nv = "^0.1.0"
 
 # The terminal: raw mode, the alternate screen, the size and the read loop.
 termios-nv = "^0.1.0"

@@ -43,5 +43,8 @@ version = "0.1.5"
 hash = "2a35e4cd48de79133b9cc84d4301804692be3ff640905c1c438c0fb8f1f839d6"
 
 [vim-motions-nv]
-source = "path"
-path = "../vim-motions-nv"
+source = "registry"
+url = "https://registry.novo-lang.org"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "5d390c94fd4d00214ca36c35f82c39a590df4611f471254a4a6190156d542487"
